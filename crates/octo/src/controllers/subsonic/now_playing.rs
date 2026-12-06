@@ -160,12 +160,15 @@ async fn outside_song(state: &AppState, id: &str) -> Option<Song> {
     let mut song = match known {
         Some(song) => song,
         None => {
-            let routing = state.external_id_registry.lookup(id).map(|r| r.snapshot())?;
+            let shared = state.external_id_registry.lookup(id)?;
+            let routing = shared.snapshot();
+            // The shown length, not the mint length (source_pin_tests).
+            let (length, _) = shared.shown_length();
             Song {
                 title: routing.title.clone().unwrap_or_default(),
                 artist: routing.artist.clone().unwrap_or_default(),
                 album: routing.album.clone().unwrap_or_default(),
-                duration: routing.duration.filter(|d| *d > 0),
+                duration: length.filter(|d| *d > 0),
                 ..Default::default()
             }
         }
