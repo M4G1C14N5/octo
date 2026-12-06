@@ -823,3 +823,22 @@ fn catalog_rows_whose_keys_all_differ_come_out_in_one_order_however_they_arrive(
         );
     }
 }
+
+#[test]
+fn fold_catalog_versions_collapses_variants_unless_query_names_one() {
+    let rows = vec![
+        ("Adele", "Rolling in the Deep"),
+        ("Adele", "Rolling in the Deep (Live)"),
+        ("Adele", "Rolling in the Deep - 2011 Remaster"),
+        ("Adele", "Someone Like You"),
+    ];
+    let folded = LastFmSearchRanking::fold_catalog_versions("adele", rows.clone(), |r| (r.0, r.1));
+    assert_eq!(
+        folded,
+        [("Adele", "Rolling in the Deep"), ("Adele", "Someone Like You")]
+    );
+
+    // Query naming a variant word keeps the variant row.
+    let live = LastFmSearchRanking::fold_catalog_versions("rolling in the deep live", rows, |r| (r.0, r.1));
+    assert_eq!(live.len(), 4);
+}

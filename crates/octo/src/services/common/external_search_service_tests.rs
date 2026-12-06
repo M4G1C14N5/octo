@@ -434,46 +434,6 @@ async fn nothing_to_search_with_is_no_results() {
     assert!(search.get_albums("song", 0).await.is_empty());
 }
 
-/// A Last.fm whose track.search answers one row, Artist - Song, after `delay`.
-async fn slow_last_fm(delay: Duration) -> (Arc<LastFmService>, MockServer) {
-    let server = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(
-                    r#"{"results":{"trackmatches":{"track":[{"name":"Song","artist":"Artist"}]}}}"#,
-                )
-                .set_delay(delay),
-        )
-        .mount(&server)
-        .await;
-    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
-        last_fm: LastFmSettings {
-            api_key: "key".into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }));
-    (
-        Arc::new(LastFmService::with_base_url(
-            settings,
-            &format!("{}/", server.uri()),
-        )),
-        server,
-    )
-}
-
-fn last_fm_wait(ms: i32) -> Option<Arc<SettingsStore>> {
-    Some(Arc::new(SettingsStore::for_tests(AppSettings {
-        subsonic: SubsonicSettings {
-            wait_for_search_durations: false,
-            search_last_fm_wait_ms: ms,
-            ..Default::default()
-        },
-        ..Default::default()
-    })))
-}
-
 fn catalog_metadata() -> Arc<FakeMetadata> {
     let metadata = one_song_metadata();
     metadata.hits.lock().insert(
@@ -491,55 +451,22 @@ fn catalog_metadata() -> Arc<FakeMetadata> {
     metadata
 }
 
-/// Last.fm late: the rows are the catalog's own track search, deduped, without waiting for
-/// Last.fm. Its answer is kept, and the next search of the words uses it without asking again.
+/// When Deezer's catalog search answers, it takes priority over Last.fm (zero Last.fm calls).
 #[tokio::test]
-async fn a_late_last_fm_gives_way_to_the_catalog_track_search_and_is_kept_for_next_time() {
+async fn catalog_search_is_preferred_over_last_fm_even_when_last_fm_key_is_set() {
     let metadata = catalog_metadata();
-    let (last_fm, server) = slow_last_fm(Duration::from_millis(800)).await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), last_fm_wait(150));
+    let (last_fm, server) = one_hit_last_fm().await;
+    let search = ExternalSearchService::new(metadata, Some(last_fm), waiting(false));
 
-    let started = std::time::Instant::now();
-    let first = search.get("song").await;
-    assert!(
-        started.elapsed() < Duration::from_millis(700),
-        "{:?}",
-        started.elapsed()
-    );
-    let titles: Vec<&str> = first.iter().map(|song| song.title.as_str()).collect();
+    let titles: Vec<String> = search
+        .get("song")
+        .await
+        .iter()
+        .map(|song| song.title.clone())
+        .collect();
+
     assert_eq!(titles, ["Deezer Song"]);
-
-    // Once Last.fm has answered, the kept build gives way and the next search uses its answer.
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let next = search.get("song").await;
-    let titles: Vec<&str> = next.iter().map(|song| song.title.as_str()).collect();
-    assert_eq!(titles, ["Song"]);
-    assert_eq!(track_searches(&server).await, 1);
-}
-
-/// Last.fm late and the catalog with nothing: Last.fm is waited for after all.
-#[tokio::test]
-async fn a_late_last_fm_is_waited_for_when_the_catalog_has_nothing() {
-    let metadata = one_song_metadata();
-    let (last_fm, _server) = slow_last_fm(Duration::from_millis(400)).await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), last_fm_wait(100));
-
-    let songs = search.get("song").await;
-
-    assert_eq!(songs.len(), 1);
-    assert_eq!(songs[0].title, "Song");
-}
-
-/// A wait of 0 waits for Last.fm however long it takes.
-#[tokio::test]
-async fn a_last_fm_wait_of_zero_never_uses_the_catalog_search() {
-    let metadata = catalog_metadata();
-    let (last_fm, _server) = slow_last_fm(Duration::from_millis(300)).await;
-    let search = ExternalSearchService::new(metadata, Some(last_fm), last_fm_wait(0));
-
-    let songs = search.get("song").await;
-
-    assert_eq!(songs[0].title, "Song");
+    assert_eq!(track_searches(&server).await, 0);
 }
 
 /// Without a Last.fm key the rows are the catalog's own track search, deduped.
@@ -555,23 +482,6 @@ async fn no_last_fm_key_searches_the_catalog() {
         .collect();
 
     assert_eq!(titles, ["Deezer Song"]);
-}
-
-/// Last.fm answering in time with nothing: the catalog's track search may still know it.
-#[tokio::test]
-async fn last_fm_finding_nothing_searches_the_catalog() {
-    let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(catalog_metadata(), Some(last_fm), waiting(false));
-
-    let titles: Vec<String> = search
-        .get("song")
-        .await
-        .iter()
-        .map(|song| song.title.clone())
-        .collect();
-
-    assert_eq!(titles, ["Deezer Song"]);
-    assert_eq!(track_searches(&server).await, 1);
 }
 
 /// A Last.fm that refuses the key (invalid, suspended, no Pro) answers 403 with error 10.
@@ -599,30 +509,21 @@ async fn refusing_last_fm() -> (Arc<LastFmService>, MockServer) {
     )
 }
 
-/// A refused key: the first search learns it and answers from the catalog; the next searches
-/// go straight to the catalog without asking Last.fm.
+/// A refused Last.fm key on the fallback path is remembered and never asked again.
 #[tokio::test]
-async fn a_refused_key_searches_the_catalog_and_last_fm_is_not_asked_again() {
+async fn a_refused_key_is_not_asked_again_when_catalogs_are_empty() {
     let (last_fm, server) = refusing_last_fm().await;
-    let search = ExternalSearchService::new(catalog_metadata(), Some(Arc::clone(&last_fm)), waiting(false));
+    let search = ExternalSearchService::new(
+        Arc::new(FakeMetadata::default()),
+        Some(Arc::clone(&last_fm)),
+        waiting(false),
+    );
 
-    let first: Vec<String> = search
-        .get("song")
-        .await
-        .iter()
-        .map(|song| song.title.clone())
-        .collect();
-    assert_eq!(first, ["Deezer Song"]);
+    assert!(search.get("song").await.is_empty());
     assert!(last_fm.key().refused());
     assert!(!last_fm.key_usable_for("track.search"));
 
-    let next: Vec<String> = search
-        .get("other song")
-        .await
-        .iter()
-        .map(|song| song.title.clone())
-        .collect();
-    assert_eq!(next, ["Deezer Song"]);
+    assert!(search.get("other song").await.is_empty());
     assert_eq!(track_searches(&server).await, 1);
 }
 
@@ -711,25 +612,424 @@ async fn without_a_last_fm_key_the_catalog_rows_put_the_named_artists_song_first
     assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
 }
 
-/// Last.fm answering in time with nothing: the catalog's rows are ordered the same way.
-#[tokio::test]
-async fn when_last_fm_finds_nothing_the_catalog_rows_put_the_named_artists_song_first() {
-    let (last_fm, server) = last_fm(0).await;
-    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), waiting(false));
+// ---- iTunes Search API primary + /lookup padding + Deezer fallback -----------------------
 
-    let songs = search.get(AFTER_THE_STORM).await;
-
-    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
-    assert_eq!(track_searches(&server).await, 1);
+struct ItunesTestHarness {
+    apple: MockServer,
+    deezer: MockServer,
+    last_fm_server: MockServer,
+    _shim: MockServer,
+    registry: Arc<crate::services::soulseek::ExternalIdRegistry>,
+    hints: Arc<crate::services::cover_art::ArtworkHints>,
+    search: ExternalSearchService,
 }
 
-/// Last.fm late: the catalog's rows are the answer for this search, ordered the same way.
+impl ItunesTestHarness {
+    async fn new() -> Self {
+        use crate::services::apple::{AppleCatalog, ApplePace, PaceConfig};
+        use crate::services::cover_art::{ArtworkHints, CoverArtAggregator};
+        use crate::services::metadata::{DeezerMetadataService, DeezerRateLimitHandler, DeezerRateLimiter};
+        use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
+        use crate::services::you_tube::YouTubeResolver;
+
+        let apple_server = MockServer::start().await;
+        let deezer_server = MockServer::start().await;
+        let last_fm_server = MockServer::start().await;
+        let shim_server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+            .mount(&shim_server)
+            .await;
+
+        let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+            last_fm: LastFmSettings {
+                api_key: String::new(),
+                ..Default::default()
+            },
+            subsonic: SubsonicSettings {
+                wait_for_search_durations: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+
+        let limiter = Arc::new(DeezerRateLimiter::new());
+        let http = Arc::new(DeezerRateLimitHandler::new(limiter));
+        let deezer = Arc::new(DeezerMetadataService::with_base_url(
+            http,
+            Arc::clone(&settings),
+            &deezer_server.uri(),
+        ));
+        let registry = Arc::new(ExternalIdRegistry::in_memory());
+        let hints = Arc::new(ArtworkHints::new());
+        let metadata = Arc::new(SoulseekMetadataService::new(
+            Arc::new(YouTubeResolver::with_base_url(Some(&shim_server.uri()))),
+            Arc::clone(&registry),
+            deezer,
+            Arc::new(CoverArtAggregator::new(Vec::new())),
+            None,
+        ));
+        let pace = Arc::new(ApplePace::new(PaceConfig::unpaced()));
+        let apple = Arc::new(AppleCatalog::with_bases(
+            pace,
+            &apple_server.uri(),
+            &apple_server.uri(),
+            None,
+        ));
+        metadata.use_apple(apple, Arc::clone(&hints));
+
+        let last_fm = Arc::new(LastFmService::with_base_url(
+            Arc::clone(&settings),
+            &format!("{}/", last_fm_server.uri()),
+        ));
+        let search = ExternalSearchService::new(metadata, Some(last_fm), Some(settings));
+
+        Self {
+            apple: apple_server,
+            deezer: deezer_server,
+            last_fm_server,
+            _shim: shim_server,
+            registry,
+            hints,
+            search,
+        }
+    }
+}
+
+fn itunes_song_json(
+    track_id: u64,
+    artist_id: u64,
+    artist: &str,
+    title: &str,
+    album: &str,
+    ms: u64,
+    explicitness: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "wrapperType": "track",
+        "kind": "song",
+        "trackId": track_id,
+        "artistId": artist_id,
+        "collectionId": track_id + 10_000,
+        "artistName": artist,
+        "trackName": title,
+        "collectionName": album,
+        "trackTimeMillis": ms,
+        "releaseDate": "2001-03-12T08:00:00Z",
+        "trackExplicitness": explicitness,
+        "artworkUrl100": format!("https://is1-ssl.mzstatic.com/image/thumb/Music/{track_id}.jpg/100x100bb.jpg"),
+        "primaryGenreName": "Electronic"
+    })
+}
+
+/// Primary iTunes search with blank LASTFM_API_KEY: returns ranked, version-folded,
+/// clean+explicit-folded hits with zero Deezer HTTP calls and zero Last.fm HTTP calls,
+/// pre-seeding TrackMeta cache, ArtworkHints, and deterministic legacy IDs.
 #[tokio::test]
-async fn when_last_fm_is_late_the_catalog_rows_put_the_named_artists_song_first() {
-    let (last_fm, _server) = slow_last_fm(Duration::from_millis(800)).await;
-    let search = ExternalSearchService::new(after_the_storm_catalog(), Some(last_fm), last_fm_wait(150));
+async fn itunes_primary_search_seeds_cache_and_hints_with_zero_deezer_and_last_fm_calls() {
+    use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+    use wiremock::matchers::path;
 
-    let songs = search.get(AFTER_THE_STORM).await;
+    let h = ItunesTestHarness::new().await;
+    let mut results = vec![
+        itunes_song_json(1001, 5468295, "Daft Punk", "Around the World", "Homework", 429_000, "cleaned"),
+        itunes_song_json(1002, 5468295, "Daft Punk", "Around the World", "Homework", 429_000, "explicit"),
+        itunes_song_json(
+            1003,
+            5468295,
+            "Daft Punk",
+            "Around the World (Live)",
+            "Alive 1997",
+            310_000,
+            "notExplicit",
+        ),
+        itunes_song_json(1004, 999999, "Дафт Панк", "Вокруг света", "Альбом", 210_000, "notExplicit"),
+    ];
+    for i in 1..=20 {
+        results.push(itunes_song_json(
+            2000 + i,
+            5468295,
+            "Daft Punk",
+            &format!("Track {i}"),
+            "Discovery",
+            200_000 + i * 1_000,
+            "notExplicit",
+        ));
+    }
 
-    assert_eq!(artists_of(&songs), AFTER_THE_STORM_ARTISTS);
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": results.len(),
+            "results": results
+        })))
+        .mount(&h.apple)
+        .await;
+
+    let songs = h.search.get("daft punk").await;
+    assert_eq!(songs.len(), 22, "20 tracks + Around the World (folded) + Cyrillic row last");
+    assert_eq!(songs[0].artist, "Daft Punk");
+    assert_eq!(songs[0].title, "Around the World");
+    assert_eq!(songs[0].album, "Homework");
+    assert_eq!(songs[0].duration, Some(429));
+    assert_eq!(songs[0].year, Some(2001));
+    assert_eq!(songs[0].explicit_content_lyrics, Some(1), "explicit wins over cleaned");
+    assert_eq!(songs.last().unwrap().artist, "Дафт Панк", "non-Latin row demoted last");
+    assert!(
+        !songs.iter().any(|s| s.title.contains("(Live)")),
+        "live variant folded into studio row"
+    );
+
+    // Zero ID drift: matches legacy make_short_id(duration=None) while carrying Apple catalog length.
+    let legacy_id = crate::services::soulseek::ExternalIdRegistry::make_short_id(&SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Daft Punk".into()),
+        title: Some("Around the World".into()),
+        duration: None,
+        ..Default::default()
+    });
+    assert_eq!(songs[0].id, legacy_id);
+    let routing = h.registry.lookup(&songs[0].id).expect("registered").snapshot();
+    assert_eq!(routing.duration, None);
+    assert_eq!(routing.catalog_seconds, Some(429));
+    assert_eq!(routing.catalog_seconds_from, Some(CatalogSource::Apple));
+
+    // ArtworkHints seeded for both song and album with 1000x1000bb.jpg URL.
+    let hinted_song = h.hints.for_routing(&SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Daft Punk".into()),
+        title: Some("Around the World".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        hinted_song.as_deref(),
+        Some("https://is1-ssl.mzstatic.com/image/thumb/Music/1002.jpg/1000x1000bb.jpg")
+    );
+    let hinted_album = h.hints.for_routing(&SoulseekRouting {
+        kind: RoutingKind::Album,
+        artist: Some("Daft Punk".into()),
+        album: Some("Homework".into()),
+        ..Default::default()
+    });
+    assert!(hinted_album.is_some());
+
+    // Zero HTTP requests to Deezer or Last.fm!
+    assert_eq!(
+        h.deezer.received_requests().await.unwrap_or_default().len(),
+        0,
+        "enrich_search_rows must hit pre-seeded cache with 0 Deezer HTTP calls"
+    );
+    assert_eq!(
+        h.last_fm_server.received_requests().await.unwrap_or_default().len(),
+        0,
+        "Last.fm must receive 0 requests when API key is blank"
+    );
+    // Above THIN_SEARCH_THRESHOLD (20): no /lookup request issued.
+    let apple_reqs = h.apple.received_requests().await.unwrap_or_default();
+    assert_eq!(apple_reqs.len(), 1);
+    assert_eq!(apple_reqs[0].url.path(), "/search");
+}
+
+/// Thin iTunes search (< 20 hits) pads via /lookup?id={artistId}&entity=song, ignoring the leading
+/// wrapperType=artist row and deduplicating against initial hits.
+#[tokio::test]
+async fn itunes_thin_search_pads_via_lookup_and_deduplicates() {
+    use wiremock::matchers::{path, query_param};
+
+    let h = ItunesTestHarness::new().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": 2,
+            "results": [
+                itunes_song_json(101, 5468295, "Daft Punk", "One More Time", "Discovery", 320_000, "notExplicit"),
+                itunes_song_json(102, 5468295, "Daft Punk", "Aerodynamic", "Discovery", 207_000, "notExplicit"),
+            ]
+        })))
+        .mount(&h.apple)
+        .await;
+    Mock::given(path("/lookup"))
+        .and(query_param("id", "5468295"))
+        .and(query_param("entity", "song"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": 4,
+            "results": [
+                { "wrapperType": "artist", "artistType": "Artist", "artistName": "Daft Punk", "artistId": 5468295 },
+                itunes_song_json(101, 5468295, "Daft Punk", "One More Time", "Discovery", 320_000, "notExplicit"),
+                itunes_song_json(103, 5468295, "Daft Punk", "Digital Love", "Discovery", 298_000, "notExplicit"),
+                itunes_song_json(104, 5468295, "Daft Punk", "Harder, Better, Faster, Stronger", "Discovery", 224_000, "notExplicit"),
+            ]
+        })))
+        .mount(&h.apple)
+        .await;
+
+    let songs = h.search.get("daft punk").await;
+    let titles: Vec<&str> = songs.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "One More Time",
+            "Aerodynamic",
+            "Digital Love",
+            "Harder, Better, Faster, Stronger"
+        ]
+    );
+    assert_eq!(h.deezer.received_requests().await.unwrap_or_default().len(), 0);
+    assert_eq!(
+        h.last_fm_server.received_requests().await.unwrap_or_default().len(),
+        0
+    );
+}
+
+/// Thin iTunes search falls back to Deezer artist top tracks when /lookup is busy.
+#[tokio::test]
+async fn itunes_thin_search_falls_back_to_deezer_artist_top_when_lookup_busy() {
+    use wiremock::matchers::path;
+
+    let h = ItunesTestHarness::new().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": 1,
+            "results": [
+                itunes_song_json(101, 5468295, "Daft Punk", "One More Time", "Discovery", 320_000, "notExplicit"),
+            ]
+        })))
+        .mount(&h.apple)
+        .await;
+    Mock::given(path("/lookup"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&h.apple)
+        .await;
+    Mock::given(path("/search/artist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{ "id": 27, "name": "Daft Punk", "nb_fan": 4_000_000, "nb_album": 30 }]
+        })))
+        .mount(&h.deezer)
+        .await;
+    Mock::given(path("/artist/27/top"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {
+                    "id": 11,
+                    "title": "One More Time",
+                    "duration": 320,
+                    "readable": true,
+                    "artist": { "id": 27, "name": "Daft Punk" },
+                    "album": { "id": 302127, "title": "Discovery" }
+                },
+                {
+                    "id": 12,
+                    "title": "Instant Crush",
+                    "duration": 337,
+                    "readable": true,
+                    "artist": { "id": 27, "name": "Daft Punk" },
+                    "album": { "id": 6575789, "title": "Random Access Memories" }
+                }
+            ]
+        })))
+        .mount(&h.deezer)
+        .await;
+
+    let songs = h.search.get("daft punk").await;
+    let titles: Vec<&str> = songs.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["One More Time", "Instant Crush"]);
+}
+
+/// When iTunes returns 429 (Busy), falls back seamlessly to Deezer without caching the degraded
+/// result, so the next search once iTunes recovers returns iTunes hits.
+#[tokio::test]
+async fn itunes_429_busy_falls_back_to_deezer_without_caching_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::path;
+
+    let h = ItunesTestHarness::new().await;
+    let apple_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&apple_calls);
+    Mock::given(path("/search"))
+        .respond_with(move |_req: &Request| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(429)
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "resultCount": 1,
+                    "results": [
+                        itunes_song_json(501, 5468295, "Daft Punk", "Around the World", "Homework", 429_000, "notExplicit")
+                    ]
+                }))
+            }
+        })
+        .mount(&h.apple)
+        .await;
+    Mock::given(path("/lookup"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": 0,
+            "results": []
+        })))
+        .mount(&h.apple)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{
+                "id": 999,
+                "title": "Deezer Fallback Song",
+                "duration": 215,
+                "artist": { "id": 27, "name": "Daft Punk" },
+                "album": { "id": 302127, "title": "Homework" }
+            }]
+        })))
+        .mount(&h.deezer)
+        .await;
+    Mock::given(path("/search/artist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": [] })))
+        .mount(&h.deezer)
+        .await;
+
+    // First search: iTunes 429 -> Deezer fallback serves seamlessly.
+    let first = h.search.get("around the world").await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].title, "Deezer Fallback Song");
+
+    // Second search: failure was NOT cached, so iTunes is asked again and wins.
+    let second = h.search.get("around the world").await;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].title, "Around the World");
+    assert_eq!(apple_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        h.last_fm_server.received_requests().await.unwrap_or_default().len(),
+        0
+    );
+}
+
+/// When iTunes returns empty (NoData), falls back seamlessly to Deezer with zero Last.fm calls.
+#[tokio::test]
+async fn itunes_empty_no_data_falls_back_to_deezer_with_zero_last_fm_calls() {
+    use wiremock::matchers::path;
+
+    let h = ItunesTestHarness::new().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": 0,
+            "results": []
+        })))
+        .mount(&h.apple)
+        .await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{
+                "id": 999,
+                "title": "Rare Indie Track",
+                "duration": 180,
+                "artist": { "id": 12, "name": "Obscure Band" },
+                "album": { "id": 34, "title": "Demo" }
+            }]
+        })))
+        .mount(&h.deezer)
+        .await;
+
+    let songs = h.search.get("rare indie track").await;
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0].title, "Rare Indie Track");
+    assert_eq!(
+        h.last_fm_server.received_requests().await.unwrap_or_default().len(),
+        0
+    );
 }

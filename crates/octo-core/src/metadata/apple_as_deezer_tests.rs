@@ -280,3 +280,115 @@ fn release_dates_and_lengths_read_as_deezers() {
     assert_eq!(seconds(Some(383_513.0)), Some(384));
     assert_eq!(seconds(Some(0.0)), None);
 }
+
+#[test]
+fn itunes_song_hits_parses_songs_ignores_videos_and_maps_fields() {
+    let payload = json!({
+        "resultCount": 4,
+        "results": [
+            {
+                "wrapperType": "artist",
+                "artistType": "Artist",
+                "artistName": "Daft Punk",
+                "artistId": 5468295
+            },
+            {
+                "wrapperType": "track",
+                "kind": "song",
+                "trackId": 697195787,
+                "artistId": 5468295,
+                "collectionId": 697194953,
+                "artistName": "Daft Punk",
+                "trackName": "Around the World",
+                "collectionName": "Homework - Single",
+                "trackTimeMillis": 429450,
+                "releaseDate": "1997-01-20T08:00:00Z",
+                "trackExplicitness": "notExplicit",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/cover.jpg/100x100bb.jpg",
+                "primaryGenreName": "Electronic"
+            },
+            {
+                "wrapperType": "track",
+                "kind": "music-video",
+                "trackId": 999999,
+                "artistId": 5468295,
+                "artistName": "Daft Punk",
+                "trackName": "Around the World (Video)",
+                "trackTimeMillis": 240000
+            },
+            {
+                "wrapperType": "track",
+                "kind": "song",
+                "trackId": 1440806723,
+                "artistId": 2715720,
+                "collectionId": 1440806041,
+                "artistName": "Kanye West",
+                "trackName": "Stronger",
+                "collectionName": "Graduation - EP",
+                "trackTimeMillis": 311867,
+                "releaseDate": "2007-09-11T12:00:00Z",
+                "trackExplicitness": "explicit",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/dd/ee/ff/grad.jpg/100x100bb.jpg",
+                "primaryGenreName": "Hip-Hop/Rap"
+            }
+        ]
+    });
+
+    let hits = read(itunes_song_hits(&payload));
+    assert_eq!(hits.len(), 2);
+
+    assert_eq!(hits[0].track_id, 697_195_787);
+    assert_eq!(hits[0].artist_id, Some(5_468_295));
+    assert_eq!(hits[0].artist, "Daft Punk");
+    assert_eq!(hits[0].title, "Around the World");
+    assert_eq!(hits[0].album.as_deref(), Some("Homework"));
+    assert_eq!(hits[0].album_id, Some(697_194_953));
+    assert_eq!(hits[0].duration_seconds, Some(429));
+    assert_eq!(hits[0].year, Some(1997));
+    assert_eq!(hits[0].explicit_content, 0);
+    assert_eq!(
+        hits[0].artwork_url_1000.as_deref(),
+        Some("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/cover.jpg/1000x1000bb.jpg")
+    );
+    assert_eq!(hits[0].genre.as_deref(), Some("Electronic"));
+
+    assert_eq!(hits[1].album.as_deref(), Some("Graduation"));
+    assert_eq!(hits[1].duration_seconds, Some(312));
+    assert_eq!(hits[1].year, Some(2007));
+    assert_eq!(hits[1].explicit_content, 1);
+
+    let unreadable = json!({ "resultCount": 1, "results": [{ "type": "track", "id": 1 }] });
+    assert_eq!(itunes_song_hits(&unreadable), AppleRead::Unreadable);
+    assert_eq!(itunes_song_hits(&json!({ "error": "x" })), AppleRead::Unreadable);
+}
+
+#[test]
+fn fold_itunes_clean_explicit_prefers_explicit_at_earlier_rank() {
+    let hit = |id: u64, artist: &str, title: &str, explicit_content: i32| ItunesSongHit {
+        track_id: id,
+        artist_id: Some(1),
+        artist: artist.into(),
+        title: title.into(),
+        album: Some(format!("Album {id}")),
+        album_id: Some(id),
+        duration_seconds: Some(200),
+        year: Some(2020),
+        explicit_content,
+        artwork_url_1000: None,
+        genre: None,
+    };
+
+    // Cleaned arrives before explicit: explicit takes the earlier slot so canonical rows carry 1.
+    let folded = fold_itunes_clean_explicit(vec![
+        hit(1, "Kanye West", "Stronger", 3),
+        hit(2, "Daft Punk", "One More Time", 0),
+        hit(3, "Kanye West", "Stronger", 1),
+        hit(4, "Artist", "Clean Only", 3),
+    ]);
+    assert_eq!(folded.len(), 3);
+    assert_eq!(folded[0].track_id, 3);
+    assert_eq!(folded[0].explicit_content, 1);
+    assert_eq!(folded[1].track_id, 2);
+    assert_eq!(folded[2].track_id, 4);
+    assert_eq!(folded[2].explicit_content, 3);
+}

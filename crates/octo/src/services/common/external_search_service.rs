@@ -10,6 +10,7 @@ use octo_core::common::{SongIdentity, SupersedableBuildCoordinator, skipped_take
 use octo_core::last_fm::SimilarTrack;
 use octo_core::last_fm::last_fm_search_cleanup::LastFmSearchCleanup;
 use octo_core::last_fm::last_fm_search_ranking::LastFmSearchRanking;
+use octo_core::metadata::apple_as_deezer::{ItunesSongHit, fold_itunes_clean_explicit};
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{SettingsStore, SubsonicSettings};
 use octo_core::soulseek::catalog_length::CatalogSource;
@@ -18,7 +19,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
+use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService, ItunesSearchAnswer};
 use crate::services::last_fm::LastFmService;
 
 /// Rows built per query, regardless of how many the caller wants.
@@ -30,8 +31,13 @@ use crate::services::last_fm::LastFmService;
 /// fallback duration, and because the Navidrome-native search path already caps here.
 pub const BUILD_SIZE: i32 = 60;
 
-// track.search returns at most 50 rows, so padding whenever the list was short of
-// BuildSize made the second, sequential Last.fm call on every search.
+// iTunes returns up to 200 rows in one request; asking for 100 gives headroom after version
+// folding and dedupe to fill BUILD_SIZE (60) without a second round-trip for almost all queries.
+const ITUNES_SEARCH_LIMIT: i32 = 100;
+const ITUNES_LOOKUP_LIMIT: i32 = 50;
+
+// Padding threshold: when initial search returns fewer than 20 unique tracks (common for
+// single-word artist searches), pad with the anchor artist's songs via /lookup.
 const THIN_SEARCH_THRESHOLD: usize = 20;
 
 /// Deadline for one build. Last.fm has no configured HTTP timeout of its own, so
@@ -199,8 +205,9 @@ impl ExternalSearchService {
             )
             .await;
         // A failed, timed-out or superseded build answers an empty list, which is not kept. A
-        // build from Deezer's rows gives way to Last.fm's answer once that is in.
-        if !songs.is_empty() {
+        // degraded Deezer fallback after iTunes was busy is not kept either, so the next search
+        // once iTunes recovers gets full iTunes results.
+        if !songs.is_empty() && source != SongSource::DeezerAfterAppleBusy {
             self.recent_songs.put(key.clone(), songs.clone(), Instant::now());
             if source == SongSource::Deezer && self.last_fm_answers.get(&key, Instant::now()).is_some() {
                 self.recent_songs.remove(&key);
@@ -338,7 +345,13 @@ impl<T> RecentResults<T> {
 pub enum SongSource {
     /// Nothing was built (a failed or superseded build).
     Nothing,
-    /// Last.fm's track.search, answered in time.
+    /// Apple's iTunes Search API (primary, keyless).
+    Apple,
+    /// Deezer's own track search after iTunes was busy (429/5xx/timeout); not cached.
+    DeezerAfterAppleBusy,
+    /// Deezer's own track search after iTunes returned no songs.
+    DeezerAfterAppleEmpty,
+    /// Last.fm's track.search, answered in time (optional fallback when iTunes and Deezer miss).
     LastFm,
     /// Last.fm's answer to an earlier search of the same words, which came too late for it.
     LastFmKept,
@@ -356,6 +369,9 @@ impl SongSource {
     fn describe(self) -> &'static str {
         match self {
             SongSource::Nothing => "nothing",
+            SongSource::Apple => "iTunes Search API",
+            SongSource::DeezerAfterAppleBusy => "Deezer's track search (iTunes busy)",
+            SongSource::DeezerAfterAppleEmpty => "Deezer's track search (iTunes found nothing)",
             SongSource::LastFm => "Last.fm",
             SongSource::LastFmKept => "Last.fm (kept from an earlier search)",
             SongSource::Deezer => "Deezer's track search (Last.fm did not answer in time)",
@@ -364,6 +380,14 @@ impl SongSource {
             SongSource::DeezerAfterLastFmEmpty => "Deezer's track search (Last.fm found nothing)",
         }
     }
+}
+
+/// One deduped song row ready to be registered as a placeholder.
+struct BuiltRow {
+    artist: String,
+    title: String,
+    seconds: Option<i32>,
+    catalog_source: Option<CatalogSource>,
 }
 
 /// What a build shares with the service: Last.fm answers kept for the next search, the
@@ -400,22 +424,16 @@ async fn build(
     rows_done: RowsDone,
 ) -> (Vec<Song>, SongSource) {
     let started = Instant::now();
-    // While another catalog answers the catalog's searches, one song search for the query (the
-    // one `song_rows` asks when Last.fm is late, so the two share it) fills the rows' album and
-    // explicit word before each row looks itself up.
-    let catalog_rows = metadata.catalog_searches_stand_in().then(|| {
-        let (metadata, query) = (Arc::clone(&metadata), query.clone());
-        tokio::spawn(async move { metadata.search_catalog_tracks(&query, BUILD_SIZE).await })
-    });
     let (collected, source) = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
     let searched = started.elapsed();
 
     let mut songs = Vec::with_capacity(collected.len());
-    for (artist, title, seconds) in &collected {
-        // A row from the catalog's own track search is that track: its length is the catalog's.
-        let catalog = seconds.map(|seconds| (seconds, CatalogSource::Deezer));
+    for row in &collected {
+        // Duration is passed ONLY as catalog length (never as mint duration_seconds), so the
+        // 22-char base62 external ID is identical to legacy placeholders (zero ID drift).
+        let catalog = row.seconds.zip(row.catalog_source);
         if let Some(hit) = metadata
-            .search_songs_by_artist_title(artist, title, 1, None, catalog)
+            .search_songs_by_artist_title(&row.artist, &row.title, 1, None, catalog)
             .await
             .into_iter()
             .next()
@@ -426,16 +444,11 @@ async fn build(
     let placed = started.elapsed();
     info!("External search '{query}' -> {} placeholder songs", songs.len());
 
-    // Album/art/year from Deezer (fast), then the ACCURATE duration for the top of the
-    // list from the real YouTube video (so the scrub bar matches the audio and the
-    // client advances correctly), waited for at most `duration_wait`. Rows not resolved by
-    // then go out with Deezer's length and are resolved in the background. Bounded + cached.
-    // The video lookups start now, so they run while Deezer answers; the pick still waits
-    // for Deezer's length.
+    // Album/art/year (pre-seeded in cache for iTunes hits -> 0 Deezer HTTP calls), then the
+    // ACCURATE duration for the top of the list from the real YouTube video (so the scrub bar
+    // matches the audio and the client advances correctly), waited for at most `duration_wait`.
+    // The video lookups start now, so they run while enrichment runs.
     metadata.prefetch_top_videos(&songs);
-    if let Some(catalog_rows) = catalog_rows {
-        let _ = catalog_rows.await;
-    }
     metadata.enrich_search_rows(&mut songs).await;
     let enriched = started.elapsed();
     // Album ownership reads tracklists from the same Deezer budget; they start now.
@@ -511,91 +524,152 @@ async fn build(
     (songs, source)
 }
 
-/// The artist and title of each row, deduped, at most [`BUILD_SIZE`]: Last.fm's, or Deezer's
-/// when Last.fm is late, has no working key or finds nothing (see [`build`]).
+/// The artist, title, catalog length and source of each row, deduped, at most [`BUILD_SIZE`]:
+///   1. Primary: iTunes Search API (`AppleCatalog::search`, with `/lookup` thin-search padding)
+///   2. Fallback: Deezer's own track search (`search_catalog_tracks`)
+///   3. Optional last fallback: Last.fm `track.search` ONLY when a usable key is configured and
+///      neither iTunes nor Deezer returned hits.
 async fn song_rows(
     query: &str,
     last_fm: Option<&Arc<LastFmService>>,
     metadata: &Arc<dyn IMusicMetadataService>,
-    last_fm_wait: Duration,
+    _last_fm_wait: Duration,
     shared: &BuildShared,
-) -> (Vec<(String, String, Option<i32>)>, SongSource) {
+) -> (Vec<BuiltRow>, SongSource) {
+    let itunes_answer = metadata.search_itunes_tracks(query, ITUNES_SEARCH_LIMIT).await;
+    let apple_busy = matches!(itunes_answer, ItunesSearchAnswer::Busy);
+    let apple_empty = matches!(itunes_answer, ItunesSearchAnswer::Hits(ref hits) if hits.is_empty());
+
+    if let ItunesSearchAnswer::Hits(hits) = itunes_answer
+        && !hits.is_empty()
+    {
+        let rows = itunes_rows(query, hits, metadata).await;
+        if !rows.is_empty() {
+            return (rows, SongSource::Apple);
+        }
+    }
+
+    let deezer_rows = catalog_rows(query, metadata).await;
+    if !deezer_rows.is_empty() {
+        let source = if apple_busy {
+            SongSource::DeezerAfterAppleBusy
+        } else if apple_empty {
+            SongSource::DeezerAfterAppleEmpty
+        } else {
+            SongSource::DeezerWithoutLastFm
+        };
+        return (deezer_rows, source);
+    }
+
     let Some(last_fm) = last_fm else {
-        return (
-            catalog_rows(query, metadata).await,
-            SongSource::DeezerWithoutLastFm,
-        );
+        return (Vec::new(), SongSource::Nothing);
     };
     if let Some(kept) = shared.last_fm_answers.get(&shared.key, Instant::now()) {
         return (last_fm_rows(query, &kept, last_fm).await, SongSource::LastFmKept);
     }
-    let asking = Arc::clone(last_fm);
-    let asked = query.to_string();
-    let mut answer = tokio::spawn(async move { asking.search_tracks(&asked, 50.min(BUILD_SIZE * 2)).await });
-    let in_time = if last_fm_wait.is_zero() {
-        Some((&mut answer).await)
-    } else {
-        tokio::time::timeout(last_fm_wait, &mut answer).await.ok()
-    };
-    if let Some(tracks) = in_time {
-        let rows = last_fm_rows(query, &tracks.unwrap_or_default(), last_fm).await;
-        if rows.is_empty() {
-            // Last.fm found nothing, or failed (a refused key fails fast): Deezer may still
-            // know the song.
-            return (
-                catalog_rows(query, metadata).await,
-                SongSource::DeezerAfterLastFmEmpty,
-            );
-        }
-        return (rows, SongSource::LastFm);
+    let tracks = last_fm.search_tracks(query, 50.min(BUILD_SIZE * 2)).await;
+    let rows = last_fm_rows(query, &tracks, last_fm).await;
+    if rows.is_empty() {
+        return (Vec::new(), SongSource::Nothing);
     }
-
-    match metadata.search_catalog_tracks(query, BUILD_SIZE).await {
-        Some(rows) if !rows.is_empty() => {
-            // Last.fm's answer, when it comes, is the next search's, and the build kept from
-            // this one gives way to it.
-            let key = shared.key.clone();
-            let answers = Arc::clone(&shared.last_fm_answers);
-            let recent = Arc::clone(&shared.recent_songs);
-            tokio::spawn(async move {
-                if let Ok(tracks) = answer.await
-                    && !tracks.is_empty()
-                {
-                    answers.put(key.clone(), Arc::new(tracks), Instant::now());
-                    recent.remove(&key);
-                }
-            });
-            (
-                deduped(
-                    ordered_hits(query, rows)
-                        .into_iter()
-                        .map(|hit| (hit.artist, hit.title, hit.seconds)),
-                ),
-                SongSource::Deezer,
-            )
-        }
-        _ => (
-            last_fm_rows(query, &answer.await.unwrap_or_default(), last_fm).await,
-            SongSource::LastFmLate,
-        ),
-    }
+    (rows, SongSource::LastFm)
 }
 
-/// Rows from the catalog's own track search (Deezer's, or Apple's standing in): the best match
-/// for the query first, and the catalog's own order among equal matches.
-async fn catalog_rows(
+/// Ranks, version-folds, and dedupes iTunes song hits, padding thin searches (`< 20` unique rows)
+/// via iTunes `/lookup?id={artistId}&entity=song` with Deezer `get_artist_top` fallback.
+async fn itunes_rows(
     query: &str,
+    hits: Vec<ItunesSongHit>,
     metadata: &Arc<dyn IMusicMetadataService>,
-) -> Vec<(String, String, Option<i32>)> {
+) -> Vec<BuiltRow> {
+    let hits = fold_itunes_clean_explicit(hits);
+    let ordered = LastFmSearchRanking::order_catalog_rows(query, hits, |hit| {
+        (hit.artist.as_str(), hit.title.as_str())
+    });
+    let folded = LastFmSearchRanking::fold_catalog_versions(query, ordered, |hit| {
+        (hit.artist.as_str(), hit.title.as_str())
+    });
+    let anchor = anchor_artist(&folded, query);
+
+    let mut collected = deduped(folded.into_iter().map(|hit| BuiltRow {
+        artist: hit.artist,
+        title: hit.title,
+        seconds: hit.duration_seconds,
+        catalog_source: Some(CatalogSource::Apple),
+    }));
+
+    if collected.len() < THIN_SEARCH_THRESHOLD
+        && let Some((anchor_id, anchor_name)) = anchor
+    {
+        let mut padded_apple = false;
+        if let Some(artist_id) = anchor_id
+            && let ItunesSearchAnswer::Hits(more) = metadata
+                .lookup_itunes_artist_songs(artist_id, ITUNES_LOOKUP_LIMIT)
+                .await
+            && !more.is_empty()
+        {
+            let more = fold_itunes_clean_explicit(more);
+            let more = LastFmSearchRanking::fold_catalog_versions(query, more, |hit| {
+                (hit.artist.as_str(), hit.title.as_str())
+            });
+            collected = deduped(collected.into_iter().chain(more.into_iter().map(|hit| BuiltRow {
+                artist: hit.artist,
+                title: hit.title,
+                seconds: hit.duration_seconds,
+                catalog_source: Some(CatalogSource::Apple),
+            })));
+            padded_apple = true;
+        }
+        if !padded_apple {
+            let top = metadata
+                .search_artist_top_tracks(&anchor_name, ITUNES_LOOKUP_LIMIT)
+                .await;
+            if !top.is_empty() {
+                let top = LastFmSearchRanking::fold_catalog_versions(query, top, |hit| {
+                    (hit.artist.as_str(), hit.title.as_str())
+                });
+                collected = deduped(collected.into_iter().chain(top.into_iter().map(|hit| BuiltRow {
+                    artist: hit.artist,
+                    title: hit.title,
+                    seconds: hit.seconds,
+                    catalog_source: Some(CatalogSource::Deezer),
+                })));
+            }
+        }
+    }
+
+    collected
+}
+
+/// Picks the anchor artist for thin-search padding: the first hit whose artist matches the query,
+/// else the first hit overall.
+fn anchor_artist(hits: &[ItunesSongHit], query: &str) -> Option<(Option<u64>, String)> {
+    hits.iter()
+        .find(|hit| {
+            SongIdentity::same_artist_name(&hit.artist, query)
+                || SongIdentity::same_artist_name(&SongIdentity::primary_artist(&hit.artist), query)
+        })
+        .or_else(|| hits.first())
+        .map(|hit| (hit.artist_id, hit.artist.clone()))
+}
+
+/// Rows from the catalog's own track search (Deezer's): the best match for the query first,
+/// version-folded, and in the catalog's own order among equal matches.
+async fn catalog_rows(query: &str, metadata: &Arc<dyn IMusicMetadataService>) -> Vec<BuiltRow> {
     metadata
         .search_catalog_tracks(query, BUILD_SIZE)
         .await
         .map(|rows| {
-            deduped(
-                ordered_hits(query, rows)
-                    .into_iter()
-                    .map(|hit| (hit.artist, hit.title, hit.seconds)),
-            )
+            let ordered = ordered_hits(query, rows);
+            let folded = LastFmSearchRanking::fold_catalog_versions(query, ordered, |hit| {
+                (hit.artist.as_str(), hit.title.as_str())
+            });
+            deduped(folded.into_iter().map(|hit| BuiltRow {
+                artist: hit.artist,
+                title: hit.title,
+                seconds: hit.seconds,
+                catalog_source: Some(CatalogSource::Deezer),
+            }))
         })
         .unwrap_or_default()
 }
@@ -608,52 +682,42 @@ fn ordered_hits(query: &str, hits: Vec<CatalogHit>) -> Vec<CatalogHit> {
 
 /// Rows from Last.fm's track.search answer: names put right, most listened first, padded with
 /// the artist's top tracks when thin.
-async fn last_fm_rows(
-    query: &str,
-    answer: &[SimilarTrack],
-    last_fm: &LastFmService,
-) -> Vec<(String, String, Option<i32>)> {
-    // Last.fm's search carries rows from mislabelled scrobbles; put their names right first,
-    // or they reach the results, the player and each listener's Last.fm as they are. Then
-    // songs titled what was typed first, then songs by the artist typed, then the songs that
-    // hold the most of the query's words, each most listened first: track.search orders by
-    // fuzzy relevance, which puts a side project's song ahead of the hit everybody means.
-    // Repeated versions of a song are one row, and rows in another script than the query go
-    // last (see LastFmSearchRanking).
+async fn last_fm_rows(query: &str, answer: &[SimilarTrack], last_fm: &LastFmService) -> Vec<BuiltRow> {
     let tracks = LastFmSearchRanking::rank(query, LastFmSearchCleanup::clean(answer));
     // Last.fm's search names no catalog length of the track.
-    let mut collected = deduped(tracks.iter().map(|t| (t.artist.clone(), t.title.clone(), None)));
+    let mut collected = deduped(tracks.iter().map(|t| BuiltRow {
+        artist: t.artist.clone(),
+        title: t.title.clone(),
+        seconds: None,
+        catalog_source: None,
+    }));
 
     if collected.len() < THIN_SEARCH_THRESHOLD {
-        // Use the first track-search hit's artist as the canonical anchor
-        // for top-tracks padding. Falls back to the raw query string when
-        // track.search came back empty.
         let anchor = tracks.first().map_or(query, |t| t.artist.as_str());
         let top_tracks = last_fm.search_artist_top_tracks(anchor, BUILD_SIZE * 2).await;
-        collected = deduped(
-            collected.into_iter().chain(
-                top_tracks
-                    .iter()
-                    .map(|t| (t.artist.clone(), t.title.clone(), None)),
-            ),
-        );
+        collected = deduped(collected.into_iter().chain(top_tracks.iter().map(|t| BuiltRow {
+            artist: t.artist.clone(),
+            title: t.title.clone(),
+            seconds: None,
+            catalog_source: None,
+        })));
     }
     collected
 }
 
 /// Artist, title and catalog length rows, each song once by `SongIdentity::match_key`, at most
 /// [`BUILD_SIZE`].
-fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(String, String, Option<i32>)> {
+fn deduped(rows: impl Iterator<Item = BuiltRow>) -> Vec<BuiltRow> {
     // HashSet<string>(OrdinalIgnoreCase) over the match keys.
     let mut seen = HashSet::new();
     let mut collected = Vec::new();
-    for (artist, title, seconds) in rows {
+    for row in rows {
         if collected.len() >= BUILD_SIZE as usize {
             break;
         }
-        let key = SongIdentity::match_key(&artist, &title);
+        let key = SongIdentity::match_key(&row.artist, &row.title);
         if seen.insert(ordinal_ignore_case_key(&key)) {
-            collected.push((artist, title, seconds));
+            collected.push(row);
         }
     }
     collected

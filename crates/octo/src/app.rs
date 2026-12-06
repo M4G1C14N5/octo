@@ -2332,6 +2332,9 @@ struct CatalogStandIn {
 impl CatalogStandIn {
     fn wire(clients: &MetadataClients, config_dir: &Path) -> Self {
         let pace = ApplePace::shared();
+        // Outside song search uses iTunes Search API as primary, so Cover turns always share
+        // the 20/min token bucket with Page turns even while Deezer is reachable.
+        pace.pin_strict();
         let apple = Arc::new(AppleCatalog::new(
             Arc::clone(&pace),
             Some(config_dir.join("apple-store.json")),
@@ -4115,6 +4118,9 @@ impl AppState {
             acoust_id.clone().run_link_poller(stopping)
         });
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
+        soulseek
+            .metadata
+            .use_apple(Arc::clone(&catalog_stand_in.apple), Arc::clone(&clients.artwork_hints));
         let metadata_service: Arc<dyn IMusicMetadataService> = soulseek.metadata.clone();
         // The Share my library switch: keeps slskd.yml's share list to it, and checks every 10
         // minutes.
@@ -4813,6 +4819,11 @@ impl AppState {
             &clients.last_fm_key,
         );
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
+        if let Some(ref apple) = apple_catalog {
+            soulseek
+                .metadata
+                .use_apple(Arc::clone(apple), Arc::clone(&clients.artwork_hints));
+        }
         let metadata_service: Arc<dyn IMusicMetadataService> = overrides
             .metadata
             .clone()

@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::common::dotnet;
+use crate::common::{SongIdentity, dotnet};
 use crate::tagging::release_distance::barcode_forms;
 
 /// Added to an Apple id so it rides in Deezer's id fields: positive, plain digits, and far above
@@ -281,6 +281,104 @@ pub fn albums(answer: &Value) -> AppleRead<Vec<Value>> {
 /// The artist objects of an Apple answer, in its order.
 pub fn artists(answer: &Value) -> AppleRead<Vec<Value>> {
     read_results(answer, artist_object)
+}
+
+/// One song result from Apple's iTunes Search or Lookup API, with all fields outside song search
+/// needs to mint a placeholder and seed metadata and cover caches without extra HTTP calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItunesSongHit {
+    pub track_id: u64,
+    pub artist_id: Option<u64>,
+    pub artist: String,
+    pub title: String,
+    pub album: Option<String>,
+    pub album_id: Option<u64>,
+    pub duration_seconds: Option<i32>,
+    pub year: Option<i32>,
+    pub explicit_content: i32,
+    pub artwork_url_1000: Option<String>,
+    pub genre: Option<String>,
+}
+
+/// Parses one iTunes song row (`wrapperType == "track"` and `kind == "song"`). Music videos,
+/// artist rows, album rows, and blank names return `None`.
+pub fn itunes_song_hit(song: &Value) -> Option<ItunesSongHit> {
+    if text(song, "wrapperType").as_deref() != Some("track") || text(song, "kind").as_deref() != Some("song")
+    {
+        return None;
+    }
+    let track_id = number(song, "trackId")?;
+    let artist = text(song, "artistName").filter(|a| !dotnet::is_blank(a))?;
+    let title = text(song, "trackName").filter(|t| !dotnet::is_blank(t))?;
+    let album = text(song, "collectionName")
+        .filter(|name| !dotnet::is_blank(name))
+        .map(|name| without_release_tail(&name).0)
+        .filter(|name| !dotnet::is_blank(name));
+    let duration_seconds = seconds(song.get("trackTimeMillis").and_then(Value::as_f64))
+        .and_then(|s| i32::try_from(s).ok())
+        .filter(|&s| s > 0);
+    let year = release_date(text(song, "releaseDate").as_deref()).and_then(|d| d[..4].parse::<i32>().ok());
+    let (_, explicit_content) = explicit_words(text(song, "trackExplicitness").as_deref());
+    let artwork_url_1000 = text(song, "artworkUrl100")
+        .or_else(|| text(song, "artworkUrl60"))
+        .filter(|url| !dotnet::is_blank(url))
+        .map(|url| artwork(&url, 1000));
+    let genre = text(song, "primaryGenreName").filter(|g| !dotnet::is_blank(g));
+    Some(ItunesSongHit {
+        track_id,
+        artist_id: number(song, "artistId"),
+        artist,
+        title,
+        album,
+        album_id: number(song, "collectionId"),
+        duration_seconds,
+        year,
+        explicit_content,
+        artwork_url_1000,
+        genre,
+    })
+}
+
+/// All song hits of an Apple Search or Lookup answer, in Apple's order.
+pub fn itunes_song_hits(answer: &Value) -> AppleRead<Vec<ItunesSongHit>> {
+    let Some(results) = answer.get("results").and_then(Value::as_array) else {
+        return AppleRead::Unreadable;
+    };
+    let mut items = Vec::new();
+    let mut known = 0usize;
+    for result in results {
+        if result.get("wrapperType").and_then(Value::as_str).is_some() {
+            known += 1;
+        }
+        if let Some(hit) = itunes_song_hit(result) {
+            items.push(hit);
+        }
+    }
+    if known == 0 && !results.is_empty() {
+        return AppleRead::Unreadable;
+    }
+    AppleRead::Read(items)
+}
+
+/// Folds exact-match-key duplicates in iTunes results so when both an explicit (`1`) and a
+/// cleaned (`3`) or unmarked (`0`) copy of the same `SongIdentity::match_key(artist, title)`
+/// appear, the explicit copy is kept at the earlier rank.
+pub fn fold_itunes_clean_explicit(hits: Vec<ItunesSongHit>) -> Vec<ItunesSongHit> {
+    let mut out: Vec<ItunesSongHit> = Vec::with_capacity(hits.len());
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    for hit in hits {
+        let key = SongIdentity::match_key(&hit.artist, &hit.title);
+        if let Some(&slot) = by_key.get(&key) {
+            if out[slot].explicit_content != 1 && hit.explicit_content == 1 {
+                out[slot] = hit;
+            }
+        } else {
+            let slot = out.len();
+            by_key.insert(key, slot);
+            out.push(hit);
+        }
+    }
+    out
 }
 
 /// The track objects of an Apple answer, in its order, each with its album's record type when

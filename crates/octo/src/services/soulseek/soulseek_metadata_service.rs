@@ -11,8 +11,11 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::{BoxFuture, Shared};
+use octo_core::common::song_identity::SongRef;
 use octo_core::common::{SongIdentity, dotnet};
-use octo_core::metadata::apple_as_deezer::apple_id;
+use octo_core::metadata::apple_as_deezer::{
+    AppleRead, ItunesSongHit, apple_id, fold_itunes_clean_explicit, itunes_song_hits,
+};
 use octo_core::metadata::deezer_metadata_service::{
     AlbumAnswer, AlbumHit, ArtistHit, TrackMeta, release_types,
 };
@@ -27,9 +30,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use super::external_id_registry::{ExternalIdRegistry, SharedRouting, TakeOffer};
-use crate::services::cover_art::CoverArtAggregator;
+use crate::services::apple::{AppleAsked, AppleCatalog, AppleClass, Entity};
+use crate::services::cover_art::{ArtworkHints, CoverArtAggregator};
 use crate::services::framework::InFlight;
-use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
+use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService, ItunesSearchAnswer};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, TrackAnswer, fold_editions};
 use crate::services::metadata::{DeezerMetadataService, Raced};
 use crate::services::you_tube::you_tube_resolver::Lookup;
@@ -125,6 +129,12 @@ struct Inner {
 
     /// The background learner a length lookup hands a song to once no catalog knows it.
     warmer: std::sync::OnceLock<Arc<StreamSizeWarmer>>,
+
+    /// Apple's iTunes Search API client for primary outside song search and length fallback.
+    apple: std::sync::OnceLock<Arc<AppleCatalog>>,
+
+    /// Cover-art hint cache seeded from iTunes song search results.
+    artwork_hints: std::sync::OnceLock<Arc<ArtworkHints>>,
 }
 
 /// What the foreground durations pass settled before its answer went out: whether it went out,
@@ -430,8 +440,17 @@ impl SoulseekMetadataService {
                 release_walks: InFlight::new(),
                 count_walks: InFlight::new(),
                 warmer: std::sync::OnceLock::new(),
+                apple: std::sync::OnceLock::new(),
+                artwork_hints: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Wires Apple's iTunes Search API client and cover-art hints for primary outside song search
+    /// and background length fallback. Once only.
+    pub fn use_apple(&self, apple: Arc<AppleCatalog>, artwork_hints: Arc<ArtworkHints>) {
+        let _ = self.inner.apple.set(apple);
+        let _ = self.inner.artwork_hints.set(artwork_hints);
     }
 
     /// Gives the service the background learner its length lookups hand songs to. Once only.
@@ -895,9 +914,40 @@ impl Inner {
                 continue;
             };
             self.apply_track_meta(song, &meta);
+            if song.year.is_none()
+                && let Some(y) = meta.year
+            {
+                song.year = Some(y);
+            }
             self.reflect_on_routing(&song.id, &meta);
         }
         cold
+    }
+
+    /// Seeds Deezer's track cache and cover-art hints from parsed iTunes song hits so
+    /// `enrich_search_rows` and `getCoverArt` hit cache with zero extra HTTP calls.
+    fn seed_itunes_hits(&self, hits: &[ItunesSongHit]) {
+        let hints = self.artwork_hints.get();
+        for hit in hits {
+            let meta = TrackMeta {
+                album_id: None,
+                album_title: hit.album.clone(),
+                album_cover_url: hit.artwork_url_1000.clone(),
+                year: hit.year,
+                duration: hit.duration_seconds,
+                artist_name: Some(hit.artist.clone()),
+                artist_image_url: None,
+                title: Some(hit.title.clone()),
+                explicit_content: Some(hit.explicit_content),
+            };
+            self.deezer.seed_track_meta(&hit.artist, &hit.title, meta);
+            if let (Some(hints), Some(art)) = (hints, hit.artwork_url_1000.as_deref()) {
+                hints.remember(RoutingKind::Song, &hit.artist, &hit.title, art);
+                if let Some(album) = hit.album.as_deref().filter(|a| !dotnet::is_blank(a)) {
+                    hints.remember(RoutingKind::Album, &hit.artist, album, art);
+                }
+            }
+        }
     }
 
     /// Look lengths up off the request, one song at a time, and store what is found on the
@@ -945,6 +995,38 @@ impl Inner {
             .remember_length(id, meta.and_then(|m| m.duration), LengthSource::Deezer)
         {
             return;
+        }
+
+        if let Some(apple) = self.apple.get() {
+            let term = format!("{artist} {title}");
+            if let AppleAsked::Answer(doc) = apple.search(&term, Entity::Song, 5, AppleClass::Background).await
+            {
+                match itunes_song_hits(&doc) {
+                    AppleRead::Read(hits) if !hits.is_empty() => {
+                        let want = SongRef::new(title, artist);
+                        let candidates: Vec<SongRef> = hits
+                            .iter()
+                            .map(|h| {
+                                SongRef::new(&h.title, &h.artist)
+                                    .with_seconds(h.duration_seconds.map(f64::from))
+                            })
+                            .collect();
+                        if let Some(best) = SongIdentity::pick_best(&want, &candidates, &SongIdentity::pick(5))
+                        {
+                            let hit = &hits[best];
+                            self.seed_itunes_hits(std::slice::from_ref(hit));
+                            if self
+                                .id_registry
+                                .remember_catalog(id, hit.duration_seconds, CatalogSource::Apple)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    AppleRead::Unreadable => apple.answer_unreadable("search"),
+                    AppleRead::Read(_) => {}
+                }
+            }
         }
 
         if let Some(last_fm) = self.last_fm.as_ref().filter(|l| l.has_api_key()) {
@@ -1446,6 +1528,105 @@ impl IMusicMetadataService for SoulseekMetadataService {
 
     async fn search_catalog_tracks(&self, query: &str, limit: i32) -> Option<Vec<CatalogHit>> {
         self.inner.deezer.search_tracks(query, limit).await
+    }
+
+    async fn search_itunes_tracks(&self, query: &str, limit: i32) -> ItunesSearchAnswer {
+        let Some(apple) = self.inner.apple.get() else {
+            return ItunesSearchAnswer::Unconfigured;
+        };
+        if dotnet::is_blank(query) || limit <= 0 {
+            return ItunesSearchAnswer::Hits(Vec::new());
+        }
+        match apple
+            .search(query, Entity::Song, limit.clamp(1, 200) as u32, AppleClass::Page)
+            .await
+        {
+            AppleAsked::Answer(doc) => match itunes_song_hits(&doc) {
+                AppleRead::Read(hits) => {
+                    let hits = fold_itunes_clean_explicit(hits);
+                    self.inner.seed_itunes_hits(&hits);
+                    ItunesSearchAnswer::Hits(hits)
+                }
+                AppleRead::Unreadable => {
+                    apple.answer_unreadable("search");
+                    ItunesSearchAnswer::Busy
+                }
+            },
+            AppleAsked::NoData => ItunesSearchAnswer::Hits(Vec::new()),
+            AppleAsked::Busy => ItunesSearchAnswer::Busy,
+        }
+    }
+
+    async fn lookup_itunes_artist_songs(&self, artist_id: u64, limit: i32) -> ItunesSearchAnswer {
+        let Some(apple) = self.inner.apple.get() else {
+            return ItunesSearchAnswer::Unconfigured;
+        };
+        if artist_id == 0 || limit <= 0 {
+            return ItunesSearchAnswer::Hits(Vec::new());
+        }
+        match apple
+            .lookup(
+                &[artist_id],
+                Some(Entity::Song),
+                limit.clamp(1, 200) as u32,
+                AppleClass::Page,
+            )
+            .await
+        {
+            AppleAsked::Answer(doc) => match itunes_song_hits(&doc) {
+                AppleRead::Read(hits) => {
+                    let hits = fold_itunes_clean_explicit(hits);
+                    self.inner.seed_itunes_hits(&hits);
+                    ItunesSearchAnswer::Hits(hits)
+                }
+                AppleRead::Unreadable => {
+                    apple.answer_unreadable("lookup");
+                    ItunesSearchAnswer::Busy
+                }
+            },
+            AppleAsked::NoData => ItunesSearchAnswer::Hits(Vec::new()),
+            AppleAsked::Busy => ItunesSearchAnswer::Busy,
+        }
+    }
+
+    async fn search_artist_top_tracks(&self, artist: &str, limit: i32) -> Vec<CatalogHit> {
+        if dotnet::is_blank(artist) || limit <= 0 {
+            return Vec::new();
+        }
+        let candidates = self.inner.deezer.search_artists(artist, ARTIST_CANDIDATES).await;
+        let exact = same_name(candidates.clone(), artist);
+        let Some(pick) = most_followed(&exact).or_else(|| candidates.first()) else {
+            return Vec::new();
+        };
+        let Some(tracks) = self.inner.deezer.get_artist_top(&pick.deezer_id, limit).await else {
+            return Vec::new();
+        };
+        let hints = self.inner.artwork_hints.get();
+        tracks
+            .iter()
+            .map(|track| {
+                let meta = TrackMeta {
+                    album_id: None,
+                    album_title: track.album.clone(),
+                    album_cover_url: track.cover_url.clone(),
+                    year: None,
+                    duration: track.duration,
+                    artist_name: Some(track.artist.clone()),
+                    artist_image_url: None,
+                    title: Some(track.title.clone()),
+                    explicit_content: track.explicit_content,
+                };
+                self.inner.deezer.seed_track_meta(&track.artist, &track.title, meta);
+                if let (Some(hints), Some(art)) = (hints, track.cover_url.as_deref()) {
+                    hints.remember(RoutingKind::Song, &track.artist, &track.title, art);
+                }
+                CatalogHit {
+                    artist: track.artist.clone(),
+                    title: track.title.clone(),
+                    seconds: track.duration.filter(|&s| s > 0),
+                }
+            })
+            .collect()
     }
 
     fn catalog_searches_stand_in(&self) -> bool {

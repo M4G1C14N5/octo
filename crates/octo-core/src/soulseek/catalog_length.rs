@@ -4,11 +4,12 @@
 use serde::{Deserialize, Serialize};
 
 /// The catalog that named a track's own length in its own row of that track: Deezer (its track
-/// rows, and the Apple stand-in for Deezer's search), MusicBrainz, Lidarr, an import's source
-/// row, ListenBrainz, or Last.fm. Written by name.
+/// rows, and the Apple stand-in for Deezer's search), Apple (iTunes Search API), MusicBrainz,
+/// Lidarr, an import's source row, ListenBrainz, or Last.fm. Written by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CatalogSource {
     Deezer,
+    Apple,
     MusicBrainz,
     Lidarr,
     Import,
@@ -22,7 +23,12 @@ impl CatalogSource {
     pub fn rank(self) -> u8 {
         match self {
             Self::LastFm => 0,
-            Self::Deezer | Self::MusicBrainz | Self::Lidarr | Self::Import | Self::ListenBrainz => 1,
+            Self::Deezer
+            | Self::Apple
+            | Self::MusicBrainz
+            | Self::Lidarr
+            | Self::Import
+            | Self::ListenBrainz => 1,
         }
     }
 
@@ -42,6 +48,7 @@ mod tests {
     fn sources_are_written_by_name_and_last_fm_ranks_lowest() {
         for (source, word) in [
             (CatalogSource::Deezer, "Deezer"),
+            (CatalogSource::Apple, "Apple"),
             (CatalogSource::MusicBrainz, "MusicBrainz"),
             (CatalogSource::Lidarr, "Lidarr"),
             (CatalogSource::Import, "Import"),
@@ -55,7 +62,13 @@ mod tests {
             );
         }
         assert!(CatalogSource::Deezer.replaces(Some(CatalogSource::LastFm)));
+        assert!(CatalogSource::Apple.replaces(Some(CatalogSource::LastFm)));
         assert!(!CatalogSource::LastFm.replaces(Some(CatalogSource::Deezer)));
+        assert!(!CatalogSource::LastFm.replaces(Some(CatalogSource::Apple)));
+        assert!(
+            !CatalogSource::Apple.replaces(Some(CatalogSource::Deezer)),
+            "of two equal ranks the first stays"
+        );
         assert!(
             !CatalogSource::Lidarr.replaces(Some(CatalogSource::Deezer)),
             "of two equal ranks the first stays"
@@ -64,6 +77,7 @@ mod tests {
             CatalogSource::Deezer.replaces(None),
             "a length with no source named counts as the lowest"
         );
+        assert!(CatalogSource::Apple.replaces(None));
         assert!(!CatalogSource::LastFm.replaces(None));
     }
 }

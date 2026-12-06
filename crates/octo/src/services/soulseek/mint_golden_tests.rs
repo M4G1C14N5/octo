@@ -104,3 +104,60 @@ async fn a_scrobble_re_mints_the_same_id() {
     assert_eq!(again, id);
     assert_eq!(id, "19DUsOXGY6lw1REIhOxvY7");
 }
+
+#[tokio::test]
+async fn itunes_song_hit_mints_exact_legacy_id_with_apple_catalog_length() {
+    use std::sync::Arc;
+
+    use octo_core::metadata::apple_as_deezer::{AppleRead, itunes_song_hits};
+    use serde_json::json;
+
+    let payload = json!({
+        "resultCount": 1,
+        "results": [{
+            "wrapperType": "track",
+            "kind": "song",
+            "trackId": 697195787,
+            "artistId": 5468295,
+            "collectionId": 697194953,
+            "artistName": "Daft Punk",
+            "trackName": "Around the World",
+            "collectionName": "Homework",
+            "trackTimeMillis": 429000,
+            "releaseDate": "1997-01-20T08:00:00Z",
+            "trackExplicitness": "notExplicit",
+            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/cover.jpg/100x100bb.jpg",
+            "primaryGenreName": "Electronic"
+        }]
+    });
+    let AppleRead::Read(hits) = itunes_song_hits(&payload) else {
+        panic!("iTunes fixture must parse");
+    };
+    let hit = &hits[0];
+
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    // Legacy placeholder mint: duration_seconds = None.
+    let legacy_id = registry.register(song(&hit.artist, &hit.title, None, None));
+
+    // iTunes placeholder mint: duration_seconds stays None; trackTimeMillis goes only into
+    // catalog_seconds under CatalogSource::Apple so existing Liked Songs & hearts keep exact IDs.
+    let itunes_id = registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some(hit.artist.clone()),
+        title: Some(hit.title.clone()),
+        duration: None,
+        ..Default::default()
+    });
+    assert_eq!(itunes_id, legacy_id);
+
+    registry.remember_catalog(&itunes_id, hit.duration_seconds, CatalogSource::Apple);
+    let snapshot = registry.lookup(&itunes_id).expect("registered").snapshot();
+    assert_eq!(snapshot.duration, None, "mint duration must stay None");
+    assert_eq!(snapshot.catalog_seconds, Some(429));
+    assert_eq!(snapshot.catalog_seconds_from, Some(CatalogSource::Apple));
+    assert_eq!(
+        ExternalIdRegistry::catalog_of(&snapshot),
+        Some(429),
+        "shown catalog length reflects Apple duration"
+    );
+}
