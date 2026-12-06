@@ -135,6 +135,27 @@ impl LastFmSearchRanking {
         ranked.into_iter().map(|(_, row)| row).collect()
     }
 
+    /// Folds repeated versions of one song ("Hello", "Hello - Live", "Hello (2011 Remaster)")
+    /// in a catalog's own answer into a single row, keeping the first-ranked hit on ties.
+    /// Does not fold when `query` names a variant word (e.g. "live", "remix", "taylor's version")
+    /// or shares a word with the stripped version marker.
+    pub fn fold_catalog_versions<T>(query: &str, rows: Vec<T>, key: impl Fn(&T) -> (&str, &str)) -> Vec<T> {
+        if has_variant_word(query) {
+            return rows;
+        }
+        let query_words = words(query);
+        let mut seen = HashSet::new();
+        rows.into_iter()
+            .filter(|row| {
+                let (artist, title) = key(row);
+                match version_key_parts(artist, title, &query_words) {
+                    Some(vkey) => seen.insert(vkey),
+                    None => true,
+                }
+            })
+            .collect()
+    }
+
     /// Whether more than half of the letters of `text` are in a script other than Latin
     /// (Cyrillic, Arabic, Hebrew, Thai, CJK, Hangul, Greek...). Text without letters is not.
     pub fn is_mostly_non_latin(text: &str) -> bool {
@@ -263,7 +284,11 @@ fn is_latin_letter(letter: char) -> bool {
 /// The primary artist and the title without its version markers, as one key. None when the
 /// markers taken off share a word with the query: that version is what was asked for.
 fn version_key(track: &SimilarTrack, query_words: &HashSet<String>) -> Option<String> {
-    let title = track.title.trim();
+    version_key_parts(&track.artist, &track.title, query_words)
+}
+
+fn version_key_parts(artist: &str, title: &str, query_words: &HashSet<String>) -> Option<String> {
+    let title = title.trim();
     let stripped = strip_versions(title);
     let tail = title.get(stripped.len()..).unwrap_or_default();
     if words(tail).iter().any(|word| query_words.contains(word)) {
@@ -271,7 +296,7 @@ fn version_key(track: &SimilarTrack, query_words: &HashSet<String>) -> Option<St
     }
     Some(format!(
         "{}|{}",
-        SongIdentity::key(&SongIdentity::primary_artist(&track.artist)),
+        SongIdentity::key(&SongIdentity::primary_artist(artist)),
         SongIdentity::key(&stripped)
     ))
 }

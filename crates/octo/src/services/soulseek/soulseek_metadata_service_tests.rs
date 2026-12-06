@@ -1295,6 +1295,94 @@ async fn complete_song_lengths_implausible_video_leaves_the_song_without_a_lengt
 }
 
 #[tokio::test]
+async fn complete_song_lengths_falls_back_from_deezer_to_itunes_without_last_fm_key() {
+    use crate::services::apple::{AppleCatalog, ApplePace, PaceConfig};
+    use crate::services::cover_art::ArtworkHints;
+
+    let deezer_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[]}"#))
+        .mount(&deezer_server)
+        .await;
+    let shim_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"tracks":[]}"#))
+        .mount(&shim_server)
+        .await;
+    let apple_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resultCount": 1,
+            "results": [{
+                "wrapperType": "track",
+                "kind": "song",
+                "trackId": 697195787,
+                "artistId": 5468295,
+                "collectionId": 697194953,
+                "artistName": "Daft Punk",
+                "trackName": "Around the World",
+                "collectionName": "Homework",
+                "trackTimeMillis": 429000,
+                "releaseDate": "1997-01-20T08:00:00Z",
+                "trackExplicitness": "notExplicit",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/cover.jpg/100x100bb.jpg"
+            }]
+        })))
+        .mount(&apple_server)
+        .await;
+
+    struct NoKeyLastFm(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl LastFmTrackLengths for NoKeyLastFm {
+        fn has_api_key(&self) -> bool {
+            false
+        }
+        async fn track_duration(&self, _artist: &str, _title: &str) -> Option<i32> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(999)
+        }
+    }
+
+    let last_fm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry = Arc::new(ExternalIdRegistry::in_memory());
+    let deezer = deezer_over(&deezer_server.uri());
+    let service = SoulseekMetadataService::new(
+        Arc::new(YouTubeResolver::with_base_url(Some(&shim_server.uri()))),
+        registry.clone(),
+        deezer,
+        Arc::new(CoverArtAggregator::new(Vec::new())),
+        Some(Arc::new(NoKeyLastFm(Arc::clone(&last_fm_calls)))),
+    );
+    let pace = Arc::new(ApplePace::new(PaceConfig::unpaced()));
+    let apple = Arc::new(AppleCatalog::with_bases(
+        pace,
+        &apple_server.uri(),
+        &apple_server.uri(),
+        None,
+    ));
+    let hints = Arc::new(ArtworkHints::new());
+    service.use_apple(apple, hints);
+
+    let mut songs = service
+        .search_songs_by_artist_title("Daft Punk", "Around the World", 1, None, None)
+        .await;
+    assert_eq!(songs[0].duration, None);
+
+    service.complete_song_lengths(&mut songs);
+    service.last_length_warm().await;
+
+    let routing = registry.lookup(&songs[0].id).expect("registered").snapshot();
+    assert_eq!(routing.catalog_seconds, Some(429));
+    assert_eq!(routing.catalog_seconds_from, Some(CatalogSource::Apple));
+    assert_eq!(SongLength::shown(&routing), (Some(429), LengthSource::Deezer));
+    assert_eq!(
+        last_fm_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Last.fm must not be called when API key is blank"
+    );
+}
+
+#[tokio::test]
 async fn complete_song_lengths_nothing_known_invents_nothing() {
     let fixture = LengthFixture::new().await;
     let song = fixture.station_row("Nobody", "Nothing").await;

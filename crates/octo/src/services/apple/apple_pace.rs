@@ -123,6 +123,7 @@ struct Waiter {
 struct State {
     config: PaceConfig,
     strict: bool,
+    pinned_strict: bool,
     tokens: u32,
     refilled_at: Option<Instant>,
     next_any: Option<Instant>,
@@ -149,6 +150,7 @@ impl State {
         Self {
             config,
             strict: false,
+            pinned_strict: false,
             tokens,
             refilled_at: None,
             next_any: None,
@@ -162,7 +164,7 @@ impl State {
     }
 
     fn needs_token(&self, class: AppleClass) -> bool {
-        class != AppleClass::Cover || self.strict
+        class != AppleClass::Cover || self.strict || self.pinned_strict
     }
 
     fn refill(&mut self, now: Instant) {
@@ -397,6 +399,16 @@ impl ApplePace {
     /// Whether Octo is answering Deezer's searches from Apple: Cover turns then take tokens too.
     pub fn set_strict(&self, strict: bool) {
         self.state.lock().strict = strict;
+        self.changed.notify_waiters();
+    }
+
+    /// Permanently enables strict token sharing for Cover turns (used when iTunes Search API is
+    /// primary for outside song search, regardless of whether Deezer is reachable).
+    pub fn pin_strict(&self) {
+        let mut state = self.state.lock();
+        state.strict = true;
+        state.pinned_strict = true;
+        drop(state);
         self.changed.notify_waiters();
     }
 

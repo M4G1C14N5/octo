@@ -248,6 +248,24 @@ async fn while_strict_covers_take_tokens_and_all_turns_stay_within_the_bucket() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn pin_strict_keeps_covers_on_token_bucket_even_after_set_strict_false() {
+    let mut config = quick(1);
+    config.spacing = Duration::ZERO;
+    let pace = Arc::new(ApplePace::new(config));
+    pace.pin_strict();
+    // DeezerReach may call set_strict(false) when Deezer is Open; pinned strict must hold.
+    pace.set_strict(false);
+    pace.turn(AppleClass::Page).await.unwrap(); // consumes the only token
+
+    let began = Instant::now();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    start(&pace, AppleClass::Cover, "cover", &tx, began);
+    settle().await;
+    let seen = drain(&mut rx, 1).await;
+    assert_eq!(seen[0], ("cover".to_string(), 3000));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_full_row_or_background_queue_refuses_its_oldest_waiter() {
     let mut config = quick(1000);
     config.row_cap = 2;

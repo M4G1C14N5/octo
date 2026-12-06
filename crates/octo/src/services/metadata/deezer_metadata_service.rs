@@ -374,6 +374,19 @@ impl DeezerMetadataService {
         }
     }
 
+    /// Seeds track metadata from another catalog (e.g. iTunes Search API) when no entry is already
+    /// cached under `(artist, title)`, so `enrich_search_rows` hits cache with zero Deezer HTTP
+    /// calls.
+    pub fn seed_track_meta(&self, artist: &str, title: &str, meta: TrackMeta) {
+        if is_blank(artist) && is_blank(title) {
+            return;
+        }
+        let key = Self::track_key(artist, title);
+        if self.get_cached(&key).is_none() {
+            self.put(self.generation(), key, Cached::Track(Some(meta)), POSITIVE_TTL);
+        }
+    }
+
     /// Resolve "artist + title" to the real album + artist (name, art, year).
     /// Pass include_year=false to skip the extra album-detail call (bulk enrichment
     /// wants duration + album fast; the year is fetched lazily by the album view).

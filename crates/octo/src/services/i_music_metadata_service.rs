@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use octo_core::metadata::apple_as_deezer::ItunesSongHit;
 use octo_core::models::domain::{Album, Artist, Song};
 use octo_core::models::search::SearchResult;
 use octo_core::models::subsonic::ExternalPlaylist;
@@ -20,6 +21,18 @@ pub struct CatalogHit {
     pub artist: String,
     pub title: String,
     pub seconds: Option<i32>,
+}
+
+/// Outcome of an iTunes Search / Lookup API song query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItunesSearchAnswer {
+    /// AppleCatalog is not wired on this metadata service (e.g. unit-test fakes).
+    Unconfigured,
+    /// iTunes answered with parsed song hits (possibly empty when no songs matched).
+    Hits(Vec<ItunesSongHit>),
+    /// iTunes could not answer this time (429/5xx/timeout/unreadable); fall back without caching
+    /// the failure.
+    Busy,
 }
 
 /// Interface for external music metadata search service
@@ -56,6 +69,25 @@ pub trait IMusicMetadataService: Send + Sync {
     /// when the catalog could not answer.
     async fn search_catalog_tracks(&self, _query: &str, _limit: i32) -> Option<Vec<CatalogHit>> {
         None
+    }
+
+    /// iTunes Search API song search (`AppleCatalog::search(..., Entity::Song, limit, Page)`).
+    /// Seeds track metadata cache and artwork hints for every hit so `enrich_search_rows` hits
+    /// cache with zero Deezer HTTP calls.
+    async fn search_itunes_tracks(&self, _query: &str, _limit: i32) -> ItunesSearchAnswer {
+        ItunesSearchAnswer::Unconfigured
+    }
+
+    /// iTunes Lookup API artist songs (`AppleCatalog::lookup(&[artist_id], Some(Entity::Song),
+    /// limit, Page)`) used for thin-search padding. Seeds track metadata cache and artwork hints.
+    async fn lookup_itunes_artist_songs(&self, _artist_id: u64, _limit: i32) -> ItunesSearchAnswer {
+        ItunesSearchAnswer::Unconfigured
+    }
+
+    /// Fallback thin-search padding: an anchor artist's top tracks via Deezer (`get_artist_top`),
+    /// seeding track metadata cache when available.
+    async fn search_artist_top_tracks(&self, _artist: &str, _limit: i32) -> Vec<CatalogHit> {
+        Vec::new()
     }
 
     /// Whether another catalog answers this catalog's searches now (Apple's, for a server Deezer
