@@ -794,8 +794,13 @@ fn at_the_worst_kept_size_a_flush_is_one_write_under_the_bound_and_lru_flushes_r
         registry.set_kept(&format!("hPlaylist{part}"), 2, Vec::new());
     }
     assert!(live[1..].iter().all(|id| registry.peek(id).is_some()));
-    assert!(kept[..15_000].iter().all(|id| registry.peek(id).is_none()));
+    // Trimmed off the LRU, they wait for the archive rather than being forgotten.
+    assert!(kept[..15_000].iter().all(|id| !registry.in_lru(id)));
     assert_eq!(registry.count(), KEPT - 15_000 + MAX);
+    registry.flush();
+    // With live[0], which the search above trimmed and the flush after it archived.
+    assert_eq!(registry.archived_count(), 15_001);
+    assert!(registry.lookup(&kept[0]).is_some(), "still ours, from the archive");
 }
 
 #[test]
