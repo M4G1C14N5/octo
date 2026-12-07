@@ -14,7 +14,7 @@
 //! many lines as the index (and at least [`IdArchive::COMPACT_MIN_LINES`]).
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -208,7 +208,7 @@ impl IdArchive {
         let mut file = File::open(&self.path)?;
         file.seek(SeekFrom::Start(offset))?;
         let mut line = Vec::new();
-        BufReader::new(file.by_ref()).read_until(b'\n', &mut line)?;
+        BufReader::new(file).read_until(b'\n', &mut line)?;
         Ok(serde_json::from_slice(&line).ok())
     }
 
