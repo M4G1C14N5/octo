@@ -2,6 +2,7 @@
 //! song lengths, search profiles, slskd's records, the candidate matching and the album folder
 //! picker) are in `octo_core::soulseek`.
 
+pub mod external_id_archive;
 pub mod external_id_registry;
 #[cfg(test)]
 #[path = "external_id_registry_facts_tests.rs"]

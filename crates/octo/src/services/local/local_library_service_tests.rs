@@ -1240,3 +1240,60 @@ async fn a_mapping_change_stamps_the_registered_song_after_the_lock_goes() {
             .is_some()
     );
 }
+
+/// The stream route's decision (`parse_song_id`) for an outside album's track id after 10,000
+/// newer ids pushed it off the registry's LRU and Octo restarted: still ours, never relayed to
+/// Navidrome (which answers error 70 and the app skips the track).
+#[tokio::test]
+async fn an_outside_album_track_evicted_and_restarted_is_still_parsed_as_external() {
+    use octo_core::soulseek::{RoutingKind, SoulseekRouting};
+    let server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(SCAN_STATUS))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let registry_path = dir.path().join("external-ids.json");
+    let track = {
+        let registry = ExternalIdRegistry::new(Some(&registry_path));
+        let track = registry.register(SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some("Don Toliver".into()),
+            title: Some("Bandit".into()),
+            album: Some("Hardstone Psycho".into()),
+            duration: Some(171),
+            track: Some(4),
+            ..Default::default()
+        });
+        for n in 0..ExternalIdRegistry::MAX_ENTRIES {
+            registry.register(SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some("Filler".into()),
+                title: Some(format!("Newer {n}")),
+                ..Default::default()
+            });
+        }
+        registry.flush();
+        track
+    };
+    let store = SettingsStore::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(server.uri()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    store.set_raw("Library:DownloadPath", Some(&dir.path().to_string_lossy()));
+    let settings = Arc::new(store);
+    let http = crate::services::http_client_factory::default_client();
+    let service = LocalLibraryService::new(
+        settings.clone(),
+        http.clone(),
+        Arc::new(ExternalIdRegistry::new(Some(&registry_path))),
+        NavidromeIdentityService::new(settings, http),
+    );
+    let (is_external, provider, external_id) = service.parse_song_id(&track);
+    assert!(is_external, "relayed to Navidrome as a library id");
+    assert_eq!(provider.as_deref(), Some("soulseek"));
+    assert_eq!(external_id.as_deref(), Some(track.as_str()));
+}
