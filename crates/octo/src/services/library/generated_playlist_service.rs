@@ -1862,9 +1862,16 @@ impl GeneratedPlaylistService {
 
     /// Liked Songs for this listener: its row and its songs (newest heart first, then by id, at
     /// most the setting's number) from one read of their hearted songs, so its count and its
-    /// length agree; when Navidrome does not answer, the last read that did. None for a caller
-    /// without a username, or when no read has succeeded yet.
-    pub async fn liked(&self, username: &str, auth: &IndexMap<String, String>) -> Option<Liked> {
+    /// length agree; when Navidrome does not answer, the last read that did. `saved` are hearts
+    /// Navidrome never holds (a family member's saved outside songs, as starred rows): they join
+    /// the list by when they were saved, and a song Navidrome already lists is not repeated.
+    /// None for a caller without a username, or when no read has succeeded yet.
+    pub async fn liked(
+        &self,
+        username: &str,
+        auth: &IndexMap<String, String>,
+        saved: Vec<Node>,
+    ) -> Option<Liked> {
         if dotnet::is_blank(username) {
             return None;
         }
@@ -1883,6 +1890,12 @@ impl GeneratedPlaylistService {
         };
         let mut songs: Vec<Node> = songs.as_ref().clone();
         let text = |song: &Node, key: &str| song.get(key).and_then(Node::as_str).unwrap_or("").to_string();
+        let mut listed: HashSet<String> = songs.iter().map(|song| text(song, "id")).collect();
+        for row in saved {
+            if listed.insert(text(&row, "id")) {
+                songs.push(row);
+            }
+        }
         songs.sort_by(|a, b| {
             text(b, "starred")
                 .cmp(&text(a, "starred"))

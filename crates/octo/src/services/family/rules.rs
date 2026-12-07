@@ -351,6 +351,78 @@ fn starred_time(at: &chrono::DateTime<chrono::Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// A member's saved outside songs as starred song rows (`starred` is when each was saved), in
+/// the order they were saved. None for a caller who is not a managed member: only members save.
+pub fn saved_song_rows(state: &AppState, caller: &FamilyCaller) -> Vec<Map<String, Value>> {
+    if !caller.managed {
+        return Vec::new();
+    }
+    let builder = &state.subsonic_response_builder;
+    state
+        .family_saved
+        .list(&caller.user)
+        .iter()
+        .map(|s| {
+            let mut fields = builder.convert_song_to_json(&saved_song(s));
+            fields.insert("starred".into(), starred_time(&s.saved).into());
+            fields
+        })
+        .collect()
+}
+
+/// A member's saved outside albums as starred album rows of `shape`, newest saved first (then
+/// by id). None for a caller who is not a managed member.
+pub fn saved_album_rows(
+    state: &AppState,
+    caller: &FamilyCaller,
+    shape: AlbumShape,
+) -> Vec<Map<String, Value>> {
+    let builder = &state.subsonic_response_builder;
+    saved_albums_newest_first(state, caller)
+        .iter()
+        .map(|a| {
+            let mut fields = builder.convert_album_to_json_as(&saved_album(a), shape);
+            fields.insert("starred".into(), starred_time(&a.saved).into());
+            fields
+        })
+        .collect()
+}
+
+/// [`saved_album_rows`] as XML elements in namespace `ns`.
+pub fn saved_album_elements(
+    state: &AppState,
+    caller: &FamilyCaller,
+    ns: Option<&str>,
+    shape: AlbumShape,
+) -> Vec<XElement> {
+    let builder = &state.subsonic_response_builder;
+    saved_albums_newest_first(state, caller)
+        .iter()
+        .map(|a| {
+            let mut element = builder.convert_album_to_xml_as(&saved_album(a), ns, shape);
+            element.set_attr("starred", starred_time(&a.saved));
+            element
+        })
+        .collect()
+}
+
+/// How many albums a managed member has saved; 0 for anyone else.
+pub fn saved_album_count(state: &AppState, caller: &FamilyCaller) -> usize {
+    if !caller.managed {
+        return 0;
+    }
+    state.family_saved.albums(&caller.user).len()
+}
+
+fn saved_albums_newest_first(state: &AppState, caller: &FamilyCaller) -> Vec<SavedAlbum> {
+    if !caller.managed {
+        return Vec::new();
+    }
+    let mut albums = state.family_saved.albums(&caller.user);
+    albums.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.id.cmp(&b.id)));
+    albums
+}
+
 /// `getStarred` and `getStarred2`: a member's saved outside songs and albums join their
 /// starred lists, starred when they were saved.
 fn saved_in_starred(context: &AnswerContext<'_>, body: Bytes) -> Bytes {
