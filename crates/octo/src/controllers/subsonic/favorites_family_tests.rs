@@ -42,7 +42,7 @@ impl Rig {
             .respond_with(navidrome_json(NO_PLAYLISTS))
             .mount(&navidrome)
             .await;
-        Mock::given(path("/rest/getAlbumList2"))
+        Mock::given(wiremock::matchers::path_regex(r"^/rest/getAlbumList2(\.view)?$"))
             .and(wiremock::matchers::query_param("f", "xml"))
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
@@ -51,7 +51,7 @@ impl Rig {
             .with_priority(1)
             .mount(&navidrome)
             .await;
-        Mock::given(path("/rest/getAlbumList2"))
+        Mock::given(wiremock::matchers::path_regex(r"^/rest/getAlbumList2(\.view)?$"))
             .respond_with(navidrome_json(LIBRARY_ALBUMS))
             .with_priority(2)
             .mount(&navidrome)
@@ -165,7 +165,7 @@ impl Rig {
         let last = requests
             .iter()
             .rev()
-            .find(|request| request.url.path() == "/rest/getAlbumList2")
+            .find(|request| request.url.path().trim_end_matches(".view") == "/rest/getAlbumList2")
             .expect("Navidrome was asked");
         let query = query_of(last);
         (
