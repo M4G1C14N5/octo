@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use super::SoulseekMetadataService;
+use super::external_id_archive::IdArchive;
 use super::other_takes::{OtherTakes, Takes};
 use super::song_video_pick::song_video;
 use super::stream_choices::StreamChoices;
@@ -190,6 +191,8 @@ impl From<SoulseekRouting> for SharedRouting {
 pub struct ExternalIdRegistry {
     path: Option<PathBuf>,
     lru: Mutex<Lru>,
+    /// The ids the LRU let go, beside the registry's file; none in memory only.
+    archive: Option<IdArchive>,
     dirty: AtomicBool,
     flush_lock: Mutex<()>,
     recovery: Mutex<Option<RoutingRecovery>>,
@@ -267,6 +270,12 @@ struct Lru {
     unconfirmed: HashSet<String>,
     /// Kept ids whose written line is out of date.
     kept_changed: HashSet<String>,
+    /// Whether a trimmed id waits in `evicted` for the archive (a registry with a file) or is
+    /// dropped (one in memory only).
+    archives: bool,
+    /// Ids trimmed off the LRU and not yet written to the archive, oldest first. Still found by
+    /// every read, and taken back by a lookup, a registration or a keeping key.
+    evicted: IndexMap<String, SharedRouting>,
 }
 
 /// A kept id's routing, the keys that hold it and its recency stamp.
@@ -299,8 +308,24 @@ impl Lru {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            self.by_id.remove(&oldest);
+            if let Some((routing, _)) = self.by_id.remove(&oldest)
+                && self.archives
+            {
+                self.evicted.shift_remove(&oldest);
+                self.evicted.insert(oldest, routing);
+            }
         }
+    }
+
+    /// Takes `id` back from the ids waiting for the archive into the LRU, as the most recently
+    /// used, trimming again.
+    fn take_back(&mut self, id: &str) -> Option<SharedRouting> {
+        let routing = self.evicted.shift_remove(id)?;
+        let stamp = self.stamp();
+        self.order.insert(stamp, id.to_string());
+        self.by_id.insert(id.to_string(), (routing.clone(), stamp));
+        self.trim();
+        Some(routing)
     }
 
     /// The next stamp.
@@ -316,6 +341,7 @@ impl Lru {
             .get(id)
             .map(|kept| kept.routing.clone())
             .or_else(|| self.by_id.get(id).map(|(r, _)| r.clone()))
+            .or_else(|| self.evicted.get(id).cloned())
     }
 
     /// Every entry of both maps, most recently used first.
@@ -353,10 +379,16 @@ impl Lru {
             self.kept_changed.insert(id.to_string());
             return true;
         }
-        let Some((routing, stamp)) = self.by_id.remove(id) else {
-            return false;
+        let (routing, stamp) = match self.by_id.remove(id) {
+            Some((routing, stamp)) => {
+                self.order.remove(&stamp);
+                (routing, stamp)
+            }
+            None => match self.evicted.shift_remove(id) {
+                Some(routing) => (routing, self.stamp()),
+                None => return false,
+            },
         };
-        self.order.remove(&stamp);
         self.kept.insert(
             id.to_string(),
             Kept {
@@ -439,9 +471,14 @@ impl ExternalIdRegistry {
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
         let choices = StreamChoices::open(path.as_deref());
         let other_takes = OtherTakes::open(path.as_deref());
+        let archive = path.as_deref().map(IdArchive::beside);
         let registry = ExternalIdRegistry {
+            lru: Mutex::new(Lru {
+                archives: archive.is_some(),
+                ..Lru::default()
+            }),
+            archive,
             path,
-            lru: Mutex::new(Lru::default()),
             dirty: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             recovery: Mutex::new(None),
@@ -491,7 +528,13 @@ impl ExternalIdRegistry {
             let lru = self.lru.lock();
             match lru.kept.get(&id) {
                 Some(kept) => (Some(kept.routing.clone()), true),
-                None => (lru.by_id.get(&id).map(|(r, _)| r.clone()), false),
+                None => (
+                    lru.by_id
+                        .get(&id)
+                        .map(|(r, _)| r.clone())
+                        .or_else(|| lru.evicted.get(&id).cloned()),
+                    false,
+                ),
             }
         };
         let registered_already = existing.as_ref().is_some_and(|p| p.ptr_eq(&routing));
@@ -563,6 +606,7 @@ impl ExternalIdRegistry {
             return (id, handle);
         }
         let stored = merged_into.unwrap_or(newcomer);
+        lru.evicted.shift_remove(&id);
         if let Some((_, old)) = lru.by_id.insert(id.clone(), (stored.clone(), stamp)) {
             lru.order.remove(&old);
         }
@@ -828,6 +872,10 @@ impl ExternalIdRegistry {
                 return Some(self.restore_as(short_id, routing));
             }
         }
+        // An id the LRU let go, as it was when it went.
+        if let Some(routing) = self.archive.as_ref().and_then(|archive| archive.get(short_id)) {
+            return Some(self.restore_as(short_id, routing));
+        }
         let recover = self.recovery.lock().clone()?;
         let routing = recover(short_id)?;
         if Self::make_short_id(&routing) != short_id {
@@ -851,8 +899,13 @@ impl ExternalIdRegistry {
             self.dirty.store(true, Ordering::SeqCst);
             return Some(routing);
         }
-        let routing = lru.by_id.get(id).map(|(r, _)| r.clone())?;
-        lru.touch(id);
+        if let Some(routing) = lru.by_id.get(id).map(|(r, _)| r.clone()) {
+            lru.touch(id);
+            return Some(routing);
+        }
+        let routing = lru.take_back(id)?;
+        drop(guard);
+        self.dirty.store(true, Ordering::SeqCst);
         Some(routing)
     }
 
@@ -2837,6 +2890,50 @@ impl ExternalIdRegistry {
         }
     }
 
+    /// Writes the ids trimmed off the LRU since the last flush to the archive, then lets them go
+    /// from memory: only those still waiting with the same routing, so one a lookup or a
+    /// registration took back meanwhile stays where it went. Read under each routing's own lock
+    /// with no registry lock held. On a failed write they wait for the next flush.
+    fn archive_evicted(&self) {
+        let Some(archive) = &self.archive else { return };
+        let waiting: Vec<(String, SharedRouting)> = self
+            .lru
+            .lock()
+            .evicted
+            .iter()
+            .map(|(id, routing)| (id.clone(), routing.clone()))
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let lines: Vec<(String, SoulseekRouting)> = waiting
+            .iter()
+            .map(|(id, routing)| (id.clone(), routing.snapshot()))
+            .collect();
+        if let Err(e) = archive.put(&lines) {
+            warn!("evicted ids could not be archived: {e}");
+            return;
+        }
+        let mut lru = self.lru.lock();
+        for (id, routing) in &waiting {
+            if lru.evicted.get(id).is_some_and(|r| r.ptr_eq(routing)) {
+                lru.evicted.shift_remove(id);
+            }
+        }
+    }
+
+    /// Whether the LRU or the kept map holds `id` (not the evicted ids waiting for the archive).
+    #[cfg(test)]
+    pub(crate) fn in_lru(&self, id: &str) -> bool {
+        let lru = self.lru.lock();
+        lru.kept.contains_key(id) || lru.by_id.contains_key(id)
+    }
+
+    /// How many ids the archive of ids the LRU let go holds (written ones only).
+    pub fn archived_count(&self) -> usize {
+        self.archive.as_ref().map_or(0, IdArchive::count)
+    }
+
     /// Writes the registry when anything changed since the last write: the LRU first, most
     /// recently used first (an older Octo keeps the first 10,000 lines, so it keeps the live
     /// ids), then the kept ids, every line with its recency stamp. A kept line is the last
@@ -2847,6 +2944,7 @@ impl ExternalIdRegistry {
         self.flush_refused();
         self.choices.flush();
         self.other_takes.flush();
+        self.archive_evicted();
         if !self.dirty.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -2976,6 +3074,10 @@ mod kept_tests;
 #[cfg(test)]
 #[path = "external_id_registry_takes_tests.rs"]
 mod takes_tests;
+
+#[cfg(test)]
+#[path = "external_id_registry_evicted_tests.rs"]
+mod evicted_tests;
 
 #[path = "external_id_registry_choices.rs"]
 mod choices;

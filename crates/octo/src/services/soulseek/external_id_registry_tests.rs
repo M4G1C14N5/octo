@@ -1030,12 +1030,12 @@ fn contexts_survive_a_restart_and_a_song_evicted_meanwhile_is_found_again_by_its
     );
     assert!(restarted.heard_by(&id, "brandon").is_some());
 
-    // Evicted from the LRU by 10,000 newer songs: a write by the raw id lands on a routing
-    // registered again, and the heart reads it there.
+    // Evicted from the LRU by 10,000 newer songs: a write by the raw id lands on the routing
+    // taken back from the evicted ids, and the heart reads it there.
     for n in 0..ExternalIdRegistry::MAX_ENTRIES {
         restarted.register(song("Filler", &format!("{n}")));
     }
-    assert!(restarted.lookup(&id).is_none(), "evicted");
+    assert!(!restarted.in_lru(&id), "evicted");
     assert!(restarted.remember_heard(&raw, "brandon", heard_video("vid-y", 5), None));
     assert!(restarted.heard_by(&raw, "brandon").is_some());
 }
