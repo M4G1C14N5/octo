@@ -128,7 +128,11 @@ pub async fn get_playlists(State(state): State<AppState>, req: Request) -> Respo
     let liked = if mix_settings.liked_songs {
         state
             .generated_playlists
-            .liked(&username, &call.parameters)
+            .liked(
+                &username,
+                &call.parameters,
+                saved_liked_rows(&state, caller.as_ref()),
+            )
             .await
             .filter(|liked| !liked.songs.is_empty())
             .map(|liked| {
@@ -138,7 +142,7 @@ pub async fn get_playlists(State(state): State<AppState>, req: Request) -> Respo
                     &mix_settings,
                     node_totals(&state, &liked.songs).1,
                 );
-                served_changed(&state, &username, &mut fields, &[]);
+                served_changed(&state, &username, &mut fields, &outside_ids(&liked.songs));
                 fields
             })
     } else {
@@ -807,6 +811,21 @@ pub(crate) fn liked_playlist_fields(
     fields
 }
 
+/// Hearts Liked Songs lists that Navidrome never holds: a family member's saved outside songs,
+/// as starred rows. None while Family is off, or for anyone but a managed member.
+pub(crate) fn saved_liked_rows(state: &AppState, caller: Option<&FamilyCaller>) -> Vec<Node> {
+    if !state.settings.current().family.enabled {
+        return Vec::new();
+    }
+    let Some(caller) = caller else {
+        return Vec::new();
+    };
+    crate::services::family::rules::saved_song_rows(state, caller)
+        .into_iter()
+        .map(|row| to_node(&Value::Object(row)))
+        .collect()
+}
+
 /// [`merge_json`]'s row put first instead of last.
 fn prepend_json(body: &[u8], container: &str, row: &str, value: Value) -> Option<Vec<u8>> {
     let mut root = Node::parse(std::str::from_utf8(body).ok()?).ok()?;
@@ -1100,6 +1119,8 @@ pub async fn get_playlist(State(state): State<AppState>, req: Request) -> Respon
 }
 
 async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAborted) -> Response {
+    // Who the family gate found behind this request, read before the request is taken apart.
+    let caller = family_caller(req.extensions()).cloned();
     let call = match SubsonicCall::read(state, req).await {
         Ok(call) => call,
         Err(response) => return response,
@@ -1181,7 +1202,12 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
         }
         let settings = state.settings.current().generated_playlists.clone();
         // The count, the length and the rows from one read of the hearted songs.
-        let Some(liked) = state.generated_playlists.liked(&username, &call.parameters).await else {
+        let saved = saved_liked_rows(state, caller.as_ref());
+        let Some(liked) = state
+            .generated_playlists
+            .liked(&username, &call.parameters, saved)
+            .await
+        else {
             return builder
                 .create_error(format, 0, "Unable to read your hearted songs")
                 .into_response();
@@ -1192,7 +1218,7 @@ async fn get_playlist_inner(state: &AppState, req: Request, aborted: &RequestAbo
         }
         let mut fields =
             liked_playlist_fields(builder, &liked.row, &settings, node_totals(state, &entries).1);
-        served_changed(state, &username, &mut fields, &[]);
+        served_changed(state, &username, &mut fields, &outside_ids(&entries));
         return builder
             .create_entries_playlist_response(format, fields, &entries)
             .into_response();

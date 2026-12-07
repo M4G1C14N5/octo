@@ -18,6 +18,7 @@ use octo_core::models::radio::LastFmRadioPlay;
 use octo_core::settings::{HeartDownloadStep, LibraryAction, LibraryRatingScope};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_subsonic::SubsonicCredential;
+use octo_subsonic::subsonic_request_parser::escape_data_string;
 use octo_subsonic::xml::XElement;
 use serde_json::Value;
 use tracing::{debug, info};
@@ -62,6 +63,8 @@ pub fn routes() -> RouteSet {
         .subsonic("unstar", get(unstar).post(unstar))
         .subsonic("getStarred", get(get_starred).post(get_starred))
         .subsonic("getStarred2", get(get_starred).post(get_starred))
+        .subsonic("getAlbumList", get(get_album_list).post(get_album_list))
+        .subsonic("getAlbumList2", get(get_album_list).post(get_album_list))
         .subsonic("setRating", get(set_rating).post(set_rating))
         .subsonic("scrobble", get(scrobble).post(scrobble))
         .subsonic("reportPlayback", get(report_playback).post(report_playback))
@@ -1122,6 +1125,218 @@ pub async fn get_starred(State(state): State<AppState>, req: Request) -> axum::r
     with_waiting_hearts(&state, &call, container, answer).await
 }
 
+/// Subsonic's default `size` for an album list, and the most it takes.
+const ALBUM_LIST_SIZE: usize = 10;
+const ALBUM_LIST_MAX: usize = 500;
+
+/// `getAlbumList` and `getAlbumList2`: Navidrome's answer, except `type=starred` for a family
+/// member who saved outside albums. Navidrome never holds those (a saved album is a link, not a
+/// file), so they come first, newest saved first, then Navidrome's starred albums, the two paged
+/// together by `offset` and `size`: the same albums getStarred2 lists for them.
+pub async fn get_album_list(State(state): State<AppState>, req: Request) -> axum::response::Response {
+    let caller = family_caller(req.extensions()).cloned();
+    let saved = match caller.as_ref() {
+        Some(caller) if state.settings.current().family.enabled => {
+            crate::services::family::rules::saved_album_count(&state, caller)
+        }
+        _ => 0,
+    };
+    if saved == 0 {
+        return crate::http::catch_all::catch_all(State(state), req).await;
+    }
+    let (mut parts, body) = req.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let call = SubsonicCall::from_parts(&state, &parts, body.clone());
+    let number = |key: &str| call.param_opt(key).map(|value| value.trim().parse::<usize>());
+    let page = match (number("size"), number("offset")) {
+        (None | Some(Ok(_)), None | Some(Ok(_))) => Some((
+            number("size")
+                .and_then(Result::ok)
+                .unwrap_or(ALBUM_LIST_SIZE)
+                .min(ALBUM_LIST_MAX),
+            number("offset").and_then(Result::ok).unwrap_or(0),
+        )),
+        // A size or an offset Navidrome must refuse is left for it to refuse.
+        _ => None,
+    };
+    let starred = call.param("type").trim().eq_ignore_ascii_case("starred");
+    let Some((size, offset)) = page.filter(|(size, _)| starred && *size > 0) else {
+        return crate::http::catch_all::catch_all(State(state), Request::from_parts(parts, Body::from(body)))
+            .await;
+    };
+    let Some(caller) = caller else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let page = StarredAlbumPage::new(saved, offset, size);
+    // Navidrome is asked for its part of the page; asked for at least one album, so its answer
+    // is still a list (and still checks the sign-in) when the saved albums fill the page.
+    let mut query: Vec<String> = Vec::new();
+    for (key, value) in call.parameters.iter() {
+        let value = match key.as_str() {
+            "offset" => page.library_offset.to_string(),
+            "size" => page.library_size.max(1).to_string(),
+            _ => value.clone(),
+        };
+        query.push(format!(
+            "{}={}",
+            escape_data_string(key),
+            escape_data_string(&value)
+        ));
+    }
+    for (key, value) in [
+        ("offset", page.library_offset),
+        ("size", page.library_size.max(1)),
+    ] {
+        if !call.parameters.contains_key(key) {
+            query.push(format!("{key}={value}"));
+        }
+    }
+    let uri = format!("{}?{}", parts.uri.path(), query.join("&"));
+    let Ok(uri) = uri.parse() else {
+        return crate::http::catch_all::catch_all(State(state), Request::from_parts(parts, Body::from(body)))
+            .await;
+    };
+    parts.uri = uri;
+    parts.method = axum::http::Method::GET;
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    let container = if parts.uri.path().to_ascii_lowercase().contains("getalbumlist2") {
+        "albumList2"
+    } else {
+        "albumList"
+    };
+    let answer =
+        crate::http::catch_all::catch_all(State(state.clone()), Request::from_parts(parts, Body::empty()))
+            .await;
+    with_saved_albums(&state, &caller, container, &page, answer).await
+}
+
+/// Where one page of a starred album list falls: the saved albums first, then the library's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StarredAlbumPage {
+    /// The saved albums on this page, as a range of the saved albums newest first.
+    pub saved_from: usize,
+    pub saved_to: usize,
+    /// Navidrome's part: from which of its starred albums, and how many.
+    pub library_offset: usize,
+    pub library_size: usize,
+}
+
+impl StarredAlbumPage {
+    /// The page `offset..offset + size` of `saved` saved albums followed by the library's.
+    pub(crate) fn new(saved: usize, offset: usize, size: usize) -> StarredAlbumPage {
+        let saved_from = offset.min(saved);
+        let saved_to = offset.saturating_add(size).min(saved);
+        StarredAlbumPage {
+            saved_from,
+            saved_to,
+            library_offset: offset.saturating_sub(saved),
+            library_size: size - (saved_to - saved_from),
+        }
+    }
+}
+
+/// The answer with the page's saved albums put first and Navidrome's cut to its part, when it is
+/// a plain 200 Navidrome accepted.
+async fn with_saved_albums(
+    state: &AppState,
+    caller: &FamilyCaller,
+    container: &str,
+    page: &StarredAlbumPage,
+    answer: axum::response::Response,
+) -> axum::response::Response {
+    use octo_subsonic::subsonic_response_builder::AlbumShape;
+    if answer.status() != StatusCode::OK || answer.headers().contains_key(header::CONTENT_ENCODING) {
+        return answer;
+    }
+    let (mut parts, body) = answer.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, STARRED_ANSWER_LIMIT).await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let shape = if container == "albumList2" {
+        AlbumShape::Id3
+    } else {
+        AlbumShape::Child
+    };
+    let edited = saved_albums_into_list(state, caller, container, shape, page, &bytes);
+    let bytes = match edited {
+        Edit::Changed(changed) => Bytes::from(changed),
+        Edit::Unchanged | Edit::Unreadable => bytes,
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    axum::response::Response::from_parts(parts, Body::from(bytes))
+}
+
+/// [`with_saved_albums`]'s edit of one answer body.
+pub(crate) fn saved_albums_into_list(
+    state: &AppState,
+    caller: &FamilyCaller,
+    container: &str,
+    shape: octo_subsonic::subsonic_response_builder::AlbumShape,
+    page: &StarredAlbumPage,
+    bytes: &[u8],
+) -> Edit {
+    use crate::services::family::rules::{saved_album_elements, saved_album_rows};
+    edit(
+        bytes,
+        |response| {
+            if response.get("status").and_then(Value::as_str) != Some("ok") {
+                return false;
+            }
+            let holder = response
+                .entry(container)
+                .or_insert_with(|| Value::Object(Default::default()));
+            let Some(holder) = holder.as_object_mut() else {
+                return false;
+            };
+            let list = holder.entry("album").or_insert_with(|| Value::Array(Vec::new()));
+            let Some(list) = list.as_array_mut() else {
+                return false;
+            };
+            list.truncate(page.library_size);
+            let saved: Vec<Value> = saved_album_rows(state, caller, shape)
+                .into_iter()
+                .skip(page.saved_from)
+                .take(page.saved_to - page.saved_from)
+                .map(Value::Object)
+                .collect();
+            list.splice(0..0, saved);
+            true
+        },
+        |root| {
+            if root.attribute("status") != Some("ok") {
+                return false;
+            }
+            let ns = root.namespace.clone();
+            if !root.elements().any(|e| e.name == container) {
+                root.push(XElement::in_namespace(ns.as_deref(), container));
+            }
+            let Some(holder) = root.elements_mut().find(|e| e.name == container) else {
+                return false;
+            };
+            let mut kept = 0;
+            holder.content.retain(|node| match node {
+                octo_subsonic::xml::XNode::Element(element) if element.name == "album" => {
+                    kept += 1;
+                    kept <= page.library_size
+                }
+                _ => true,
+            });
+            let saved: Vec<XElement> = saved_album_elements(state, caller, ns.as_deref(), shape)
+                .into_iter()
+                .skip(page.saved_from)
+                .take(page.saved_to - page.saved_from)
+                .collect();
+            holder.add_first(saved);
+            true
+        },
+    )
+}
+
 /// The answer with the caller's waiting hearts added, when it is a plain 200 Navidrome accepted.
 async fn with_waiting_hearts(
     state: &AppState,
@@ -1717,7 +1932,12 @@ fn note_now_playing(
 
 /// A now-playing scrobble (`submission=false`) puts an outside song in `getNowPlaying`, where
 /// Navidrome never lists it; a library song started on the same player takes its place.
-async fn note_outside_now_playing(state: &AppState, call: &SubsonicCall, ids: &[String], submissions: &[String]) {
+async fn note_outside_now_playing(
+    state: &AppState,
+    call: &SubsonicCall,
+    ids: &[String],
+    submissions: &[String],
+) {
     let started = ids.iter().enumerate().rev().find(|(index, id)| {
         let submission = if submissions.len() == 1 {
             submissions.first()
@@ -2036,6 +2256,10 @@ mod tests {
 #[cfg(test)]
 #[path = "stars_family_tests.rs"]
 mod family_tests;
+
+#[cfg(test)]
+#[path = "favorites_family_tests.rs"]
+mod favorites_family_tests;
 
 #[cfg(test)]
 #[path = "stars_hearts_tests.rs"]
